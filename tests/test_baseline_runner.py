@@ -301,6 +301,28 @@ class BaselineCorpusTests(unittest.TestCase):
             self.assertTrue(saved["started_at_utc"])
             self.assertTrue(saved["finished_at_utc"])
 
+    def test_changed_system_binary_fails_only_the_profiles_that_use_it(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            system_file = root / "system-tool"
+            system_file.write_bytes(b"another OS release")
+            command = {"id": "ok", "argv": ["{python}", "-c", "print('ok')"], "timeout_seconds": 5}
+            manifest = {
+                "schema_version": 1,
+                "corpus_id": "system-binary-test",
+                "entries": [{"id": "tool", "kind": "host-system-binary", "path": str(system_file),
+                             "size_bytes": 1, "sha256": "0" * 64, "when": {}, "required_when_matched": True}],
+                "profiles": [
+                    {"id": "independent", "when": {}, "commands": [command]},
+                    {"id": "reads-it", "when": {}, "commands": [dict(command, id="reads", requires_entries=["tool"])]},
+                ],
+            }
+            run = lambda profile: baseline.run_baseline(manifest, "0" * 64, root, root / profile, [profile])
+            independent, reads_it = run("independent"), run("reads-it")
+            self.assertEqual(independent["status"], "passed", independent)
+            self.assertEqual(independent["entries"][0]["status"], "failed")     # still reported
+            self.assertEqual(reads_it["status"], "failed", reads_it)
+
 
 if __name__ == "__main__":
     unittest.main()
