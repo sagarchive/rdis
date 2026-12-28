@@ -40,6 +40,8 @@ RDIS uses the optional `pypcode` package as a SLEIGH/P-code semantics frontend f
 | AI integration | **built-in standard-library MCP server** | Integrated MCP server |
 | Debugger | LLDB batch wrapper (static + live) | LLDB/GDB |
 | GUI | web three-pane (navigator / asm / pseudo-CFG), or native window | native app |
+| Editing the pseudo-code | set a function's C prototype, rename variables, retype stack locals, declare structs; callers follow the new signature (UI double-click, console `proto` / `var` / `struct`, MCP) | yes |
+| Byte patching | hex bytes or no-ops, written to a new copy of the file; the original is never changed (`--patch`, console `patch`, MCP) | yes |
 | Analysis database | renames + comments persisted to `<binary>.rdb`, shared by CLI/GUI/MCP; **content-addressed analysis cache** (`.rdis_cache/`) reopens a 9 MB Flutter lib in 0.6s instead of 31s | yes |
 | Android JNI | **`env->FindClass(...)` naming for all 229 JNIEnv slots; `RegisterNatives` tables found and their natives named + typed** | no |
 | Runs on Linux | **yes** | **yes** ([supported Linux builds](https://www.hopperapp.com/download)) |
@@ -122,6 +124,7 @@ python -m rdis BIN --allow-legacy-rdb     # only after verifying an old sidecar'
 python -m rdis blob.bin --loader raw --arch arm64 --base 0x8000 -f start -d   # headerless firmware
 python -m rdis --list-archs                                      # every CPU rdis can load
 python -m rdis --capabilities                                   # what is supported per CPU and level, as JSON
+python -m rdis BIN --patch check=nop:8 --patch-out NEW          # copy of BIN with bytes changed (also ADDR=HEX)
 python -m rdis OLD --diff NEW                                   # match functions across two builds
 python -m rdis BIN --triage                                     # entropy, packing indicators, runtime hints
 python -m rdis APP_OR_PKG --triage                              # one table per bundle or installer: runtime, entropy, signature, scripts
@@ -153,7 +156,7 @@ edges remain neutral and the entry block is highlighted. Fit-to-view uses render
 exported SVG resolves theme colors for standalone viewing. Chromium CI tests graph geometry,
 keyboard selection, zoom, minimap navigation, light/dark label contrast, SVG export, and a real
 compiled binary rendered through the live RDIS server.
-Double-click a function to rename it; double-click an instruction address to comment. Renames and
+Double-click a function or a pseudo-code variable to rename it; double-click an instruction address to comment. Renames and
 comments save to `<binary>.rdb` next to the binary and reload automatically. Version-2 sidecars are tied to a SHA-256 digest of the exact input bytes; replacing a binary at the same path therefore cannot silently attach stale annotations. Legacy sidecars without a content digest are ignored by default. Use `rdis BIN --allow-legacy-rdb` or `rdis-gui --allow-legacy-rdb` only after independently confirming that the old sidecar belongs to the current binary; this migration cannot be verified automatically.
 
 Drop any file on the page: native binaries (Mach-O/ELF/PE/`.so`/`.dylib`) open directly;
@@ -206,7 +209,7 @@ PYTHONPATH=. python -m rdis.mcp_server
 Register in an MCP client with command `python`, args `["-m","rdis.mcp_server"]`, `cwd` = this repo
 (use the venv's python).
 
-44 tools, each with a typed input schema (`additionalProperties: false`) and a `readOnlyHint` annotation:
+49 tools, each with a typed input schema (`additionalProperties: false`) and a `readOnlyHint` annotation:
 
 | Group | Tools |
 |---|---|
@@ -214,7 +217,8 @@ Register in an MCP client with command `python`, args `["-m","rdis.mcp_server"]`
 | Read: code | `disassemble`, `decompile`, `cfg`, `basic_blocks`, `stack_frame`, `hexdump`, `read_bytes`, `find_bytes`, `find_insns` |
 | Read: relationships | `xrefs`, `callers`, `callees`, `callgraph`, `diff`, `signatures`, `sig_db_load`, `sig_db_match`, `xrefs_from`, `exports`, `globals` |
 | Run | `emulate` (P-code interpreter; never executes host code, step budget capped) |
-| Write (persist to `<binary>.rdb`) | `rename`, `rename_many`, `comment`, `define_function`, `undefine_function`, `set_type`, `bookmarks`, `sig_db_build` |
+| Write (persist to `<binary>.rdb`) | `rename`, `rename_many`, `comment`, `define_function`, `undefine_function`, `set_type`, `bookmarks`, `sig_db_build`, `set_prototype`, `set_variable`, `declare_struct`, `patch_bytes` |
+| Write a file | `export_patched` (a new file; refuses to overwrite) |
 
 Contract: bad requests get JSON-RPC errors (`-32601` unknown method, `-32602` unknown tool, missing, unknown or
 mistyped argument). A tool that runs and fails returns `isError` with `{"error": {"code", "message"}}` where `code` is
@@ -276,7 +280,8 @@ rdis/
   loader.py      formats -> uniform Image (Mach-O/ELF/PE + chained fixups)
   arch.py        CPU backends: decode + branch/data-ref facts
   analysis.py    functions, basic blocks, xrefs, strings
-  decompile.py   CFG structuring (dominators, loops) -> nested C
+  decompile.py   CFG structuring (dominators, loops, && / || conditions) -> nested C
+  edits.py       user prototypes, variable names, structs, byte patches
   lift.py        per-block symbolic execution -> C statements
   objc.py        Objective-C runtime metadata + type-encoding decoder
   swift.py       Swift 5 type metadata

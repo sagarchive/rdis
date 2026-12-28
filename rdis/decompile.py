@@ -85,7 +85,7 @@ class Structurer:
                  ("if", a, then, els, negate) ("loop", h, form, body, follow)
     """
 
-    def __init__(self, prog, func):
+    def __init__(self, prog, func, pure=frozenset()):
         self.prog, self.func, self.blocks, self.arch = prog, func, func.blocks, prog.arch
         B = self.blocks
         self.succ = {a: [s for s in dict.fromkeys(b.succs) if s in B] for a, b in B.items()}
@@ -93,9 +93,13 @@ class Structurer:
         for a, ss in self.succ.items():
             for s in ss:
                 self.pred[s].append(a)
+        self.fwd = {}     # jump-only block -> where it leads
+        self._skip_trampolines()
+        self.conds = {}   # block -> (taken, fallthrough, expr) for branches merged into && / ||
+        self._merge_conditions(pure)
         self.idom = _idoms(lambda a: self.succ[a], lambda a: self.pred[a], func.addr)
         # post-dominators on the reversed graph, rooted at a virtual exit joined to every exit block
-        exits = [a for a in B if not self.succ[a] or self.arch.kind(B[a].insns[-1]) in (RET, IJMP)]
+        exits = [a for a in self.succ if not self.succ[a] or self.arch.kind(B[a].insns[-1]) in (RET, IJMP)]
         rsucc = lambda a: exits if a == EXIT else self.pred[a]
         rpred = lambda a: (self.succ[a] + ([EXIT] if a in exits else [])) if a != EXIT else []
         self.ipdom = _idoms(rsucc, rpred, EXIT)
@@ -103,9 +107,81 @@ class Structurer:
         self.placed, self.active, self.labels = set(), [], set()
         self._reach = {}
 
+    def _branch(self, a):
+        """(taken, fallthrough, condition) of a two-way block; a target outside the function is None."""
+        if a in self.conds:
+            return self.conds[a]
+        blk = self.blocks[a]
+        taken = self.arch.target(blk.insns[-1])
+        taken, fall = self.fwd.get(taken, taken), self.fwd.get(blk.end, blk.end)
+        t = taken if taken in self.succ else None
+        f = fall if fall in self.succ else next((s for s in self.succ[a] if s != t), None)
+        return t, f, ("leaf", a)
+
+    def _case_targets(self):
+        return {t for jt in getattr(self.prog, "jump_tables", {}).values() for t in jt["cases"].values()}
+
+    def _skip_trampolines(self):
+        """Route edges around blocks that hold nothing but a jump, so they cannot hide a shared target."""
+        cases = None
+        for b in list(self.succ):
+            blk = self.blocks[b]
+            if b == self.func.addr or len(self.succ[b]) != 1 or len(blk.insns) != 1 or blk.delay is not None \
+                    or self.arch.kind(blk.insns[0]) != JMP or self.succ[b] == [b] or not self.pred[b]:
+                continue
+            cases = self._case_targets() if cases is None else cases
+            if b in cases:
+                continue
+            to = self.succ.pop(b)[0]
+            preds = self.pred.pop(b)
+            for p in preds:
+                self.succ[p] = list(dict.fromkeys(to if s == b else s for s in self.succ[p]))
+            self.pred[to] = list(dict.fromkeys([p for p in self.pred[to] if p != b] + preds))
+            self.fwd = {k: to if v == b else v for k, v in self.fwd.items()}
+            self.fwd[b] = to
+
+    def _merge_conditions(self, pure):
+        """Fold `if (a) if (b)` chains that share a target into one short-circuit condition.
+
+        `pure` holds blocks known to emit no statement, so evaluating the second test inside the
+        condition is the same as running its block. The merged block leaves the graph."""
+        two_way = lambda x: len(self.succ[x]) == 2 and self.arch.kind(self.blocks[x].insns[-1]) == CJMP
+        cases = self._case_targets() if pure else ()
+        work = [a for a in self.succ if two_way(a)] if pure else []
+        while work:
+            a = work.pop()
+            if a not in self.succ:
+                continue
+            t, f, ea = self._branch(a)
+            for b in (f, t):
+                if b not in pure or b not in self.succ or b == self.func.addr or b in cases \
+                        or self.pred[b] != [a] or not two_way(b):
+                    continue
+                bt, bf, eb = self._branch(b)
+                if None in (t, f, bt, bf) or b in (bt, bf):
+                    continue
+                if b == f and t in (bt, bf):        # a true, or b decides: a || b
+                    other = bf if bt == t else bt
+                    new = (t, other, ("||", ea, eb if bt == t else ("!", eb)))
+                elif b == t and f in (bt, bf):      # a false, or b decides: a && b
+                    other = bt if bf == f else bf
+                    new = (other, f, ("&&", ea, eb if bf == f else ("!", eb)))
+                else:
+                    continue
+                if new[0] == new[1]:
+                    continue
+                self.conds[a] = new
+                for s in self.succ.pop(b):
+                    self.pred[s] = list(dict.fromkeys(a if x == b else x for x in self.pred[s]))
+                self.succ[a] = [new[0], new[1]]
+                del self.pred[b]
+                self.conds.pop(b, None)
+                work += [a] + self.pred[a]
+                break
+
     def _natural_loops(self):
         loops = {}
-        for n in self.blocks:
+        for n in self.succ:
             if n not in self.idom:
                 continue  # unreachable from entry
             for h in self.succ[n]:
@@ -152,6 +228,11 @@ class Structurer:
                     if chain:  # small shared exit: duplicate it rather than goto (tail duplication)
                         out += [("block", c) for c in chain] + [("ret", chain[-1])]
                         return out
+                    chain = self._dup_join(a, end, loop)
+                    if chain:  # small shared block that rejoins this region: copy it, then carry on
+                        out += [("block", c) for c in chain]
+                        a = self.succ[chain[-1]][0]
+                        continue
                     self.labels.add(a)
                     out.append(("goto", a))
                     break
@@ -207,11 +288,26 @@ class Structurer:
             a = self.succ[a][0]
         return None
 
+    def _dup_join(self, a, end, loop, max_insns=8, max_blocks=3):
+        """Straight-line blocks from `a` that lead to where this region continues anyway (its end, or
+        the innermost loop's header/follow), if small enough to copy instead of a goto."""
+        stops = {end} | ({loop["header"], loop["follow"]} if loop else set())
+        chain, n = [], 0
+        while len(chain) < max_blocks:
+            if a in self.loops or a in chain or len(self.succ[a]) != 1:
+                return None
+            b = self.blocks[a]
+            n += len(b.insns)
+            if n > max_insns or self.arch.kind(b.insns[-1]) in (RET, CJMP, IJMP):
+                return None
+            chain.append(a)
+            a = self.succ[a][0]
+            if a in stops:
+                return chain
+        return None
+
     def _if(self, a, end):
-        blk = self.blocks[a]
-        taken = self.arch.target(blk.insns[-1])
-        t = taken if taken in self.blocks else None
-        f = blk.end if blk.end in self.blocks else next((s for s in self.succ[a] if s != t), None)
+        t, f, _ = self._branch(a)
         join = self.ipdom.get(a)
         loop = self.active[-1] if self.active else None
         if join == EXIT or (loop and join not in loop["body"] and join != loop["follow"]):
@@ -240,7 +336,7 @@ class Structurer:
         if self.arch.kind(hb.insns[-1]) == CJMP and follow is not None and follow in self.succ[h] \
                 and len(self.succ[h]) == 2:
             enter = next(s for s in self.succ[h] if s != follow)
-            exit_on_taken = self.arch.target(hb.insns[-1]) == follow
+            exit_on_taken = self._branch(h)[0] == follow
             self.placed.add(h)
             body_nodes = self._seq(enter, h) if enter != h else []
             form = ("test", exit_on_taken)        # header block is the loop test
@@ -423,12 +519,17 @@ def webs(func, live_in, live_out, defs):
     return entry_names, def_names
 
 
+class _ImpureCondition(Exception):
+    """A block merged into a condition produced a statement after all."""
+
+
 class Decompiler:
     # ISAs the pattern lifter models; the rest (MIPS, RISC-V, ...) decompile through the IR.
     # RDIS_IR=1 routes every ISA through the IR (needs pypcode beyond MIPS/RISC-V).
     LEGACY = ("x86", "x86_64", "arm64", "arm")
 
-    def __init__(self, prog, func, engine=None):
+    def __init__(self, prog, func, engine=None, merge=None):
+        """`merge`: blocks a previous pass saw emit no statement (None on the first pass)."""
         import os
         from . import ir
         self.prog, self.func = prog, func
@@ -436,14 +537,32 @@ class Decompiler:
                             else "legacy")
         self.engine = engine if engine == "legacy" or ir.IRLifter.supports(prog.arch) else "legacy"
         self.lifter = ir.IRLifter(prog) if self.engine == "ir" else lift.Lifter(prog)
+        self.merge, self._pure = merge, set()
 
     _IDENT = re.compile(r"(?<![\w.])[A-Za-z_]\w*")  # not the x in 0x10
 
     def c(self):
+        """The function as C, with the user's variable names applied."""
+        from . import edits
+        text = self._c()
+        names = getattr(self.prog, "func_edits", {}).get(self.func.addr, {}).get("names", {})
+        self.variables = {names.get(v, v): v for v in getattr(self, "variables", ())}
+        self.identifiers = set(self._IDENT.findall(edits.rename_tokens(text, names)))
+        return edits.rename_tokens(text, names)
+
+    def _again(self, merge):
+        """Decompile once more with what this pass learned."""
+        d = Decompiler(self.prog, self.func, self.engine, merge)
+        text = d._c()
+        self.variables = getattr(d, "variables", ())
+        return text
+
+    def _c(self):
         name = self.prog.display(self.func.addr) or f"sub_{self.func.addr:x}"
         if self.func.addr not in self.func.blocks:   # undecodable/empty (e.g. wrong-mode stub)
             return f"/* {name}: no decodable instructions at this address */\nvoid {name}(void) {{}}\n"
-        st = Structurer(self.prog, self.func)
+        st = Structurer(self.prog, self.func, self.merge or frozenset())
+        self.conds = st.conds
         tree = st.run()
         self.labels = st.labels
         name = self.prog.display(self.func.addr) or f"sub_{self.func.addr:x}"
@@ -454,14 +573,19 @@ class Decompiler:
         live_in, L.live_out, defs = (L.liveness(self.func, returns) if hasattr(L, "liveness")
                                      else liveness(L, self.func, returns))
         L.entry_names, L.def_names = webs(self.func, live_in, L.live_out, defs)
-        body = self._tidy(self._emit(tree, 1))         # then: allocates temps/locals
+        try:
+            body = self._tidy(self._emit(tree, 1))     # then: allocates temps/locals
+        except _ImpureCondition:
+            return self._again(frozenset())
+        if self.merge is None and Structurer(self.prog, self.func, frozenset(self._pure)).conds:
+            return self._again(frozenset(self._pure))
         mixed = {n for n, k in getattr(L, "_assignkinds", {}).items() if len(k) > 1}
         hint = self.prog.__dict__.setdefault("_vec_hint", {})
         if mixed - set(hint.get(self.func.addr, ())):
             # a register web is written both as a vector and through a scalar view: decompile once
             # more, now writing its scalar values as vectors (lane 0, upper lanes zero, as on arm64)
             hint[self.func.addr] = set(hint.get(self.func.addr, ())) | mixed
-            return Decompiler(self.prog, self.func, self.engine).c()
+            return self._again(self.merge)
         # count every identifier once; a temp used only by its own definition drops the "vN = "
         counts = Counter(self._IDENT.findall("\n".join(body)))
         dead = {t for t in self.lifter._temps if counts.get(t, 0) == 1}
@@ -484,6 +608,7 @@ class Decompiler:
                 seen.add(n)
                 uniq.append(d)
         decls = uniq
+        self.variables = seen | set(re.findall(r"(\w+)(?=[,)])", sig.split("(", 1)[1])) - {"void"}
         tables = self._table_decls(counts)   # static const arrays for recovered lookup tables
         nat = getattr(self.prog, "jni_natives", {}).get(self.func.addr)
         if nat:   # registered via RegisterNatives: show the Java-side method it implements
@@ -532,6 +657,27 @@ class Decompiler:
             placed.add(a)
             out.append(f"{pad[:-4] if len(pad) >= 4 else ''}loc_{a:x}:")
 
+    def _lift(self, a):
+        lines = self.lifter.block(self.func.blocks[a])
+        if not lines:
+            self._pure.add(a)
+        return lines
+
+    def _condition(self, a):
+        """Condition of the just-lifted block `a`, including the tests merged into it."""
+        expr = self.conds[a][2] if a in self.conds else ("leaf", a)
+
+        def text(e):
+            if e[0] == "leaf":
+                if e[1] != a and self.lifter.block(self.func.blocks[e[1]]):
+                    raise _ImpureCondition
+                return self.lifter.condition(self.func.blocks[e[1]])
+            if e[0] == "!":
+                return negate(text(e[1]))
+            left = text(e[1])              # in evaluation order: the second test may use the first's flags
+            return lift.Lifter._bin(left, e[0], text(e[2]))
+        return text(expr)
+
     def _emit(self, nodes, depth):
         pad = "    " * depth
         out = []
@@ -539,12 +685,12 @@ class Decompiler:
             tag = node[0]
             if tag == "block":
                 self._label(node[1], pad, out)
-                out += [pad + s for s in self.lifter.block(self.func.blocks[node[1]])]
+                out += [pad + s for s in self._lift(node[1])]
             elif tag == "ret":
                 out += [pad + ln for ln in self.lifter.ret(self.func.blocks[node[1]]).split("\n")]
             elif tag == "if":
                 _, a, then, els, neg = node
-                cond = self.lifter.condition(self.func.blocks[a])
+                cond = self._condition(a)
                 cond = negate(cond) if neg else cond
                 k = {"0": "0", "1": "1", "!0": "1", "!1": "0", "!(0)": "1", "!(1)": "0"}.get(cond.strip())
                 if k:                               # folded to a constant: keep only the live arm
@@ -604,8 +750,8 @@ class Decompiler:
         self._label(h, pad, out)
         if form:  # header is the test: lift it now so its compare drives the loop condition
             _, exit_on_taken = form
-            hdr = self.lifter.block(self.func.blocks[h])
-            cond = self.lifter.condition(self.func.blocks[h])
+            hdr = self._lift(h)
+            cond = self._condition(h)
             stay = negate(cond) if exit_on_taken else cond
             inner = self._strip_latch(self._emit(body, depth + 1), pad + "    ")
             if not hdr:

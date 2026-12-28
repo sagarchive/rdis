@@ -8,7 +8,7 @@ documents. Security model, because this is meant to run as a free online tool:
   * opening arbitrary server-side paths is allowed only when bound to loopback;
   * the console's `py` command exists only with --allow-python (it is code execution).
 """
-import argparse, hashlib, json, os, sys, threading, warnings, webbrowser
+import argparse, base64, hashlib, json, os, sys, threading, warnings, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -16,7 +16,7 @@ import lief
 
 from .loader import open_image
 from .analysis import Program, _binary_sha256
-from . import cache, containers, render, console
+from . import cache, containers, edits, render, console
 from .decompile import Decompiler
 
 WEB = os.path.join(os.path.dirname(__file__), "web")
@@ -307,7 +307,8 @@ def _api_doc(route, q, arg, P):
         if route == "listing":
             return {"name": P.display(f.addr), "addr": hex(f.addr), "rows": render.listing(P, f)}
         if route == "pseudo":
-            return {"name": P.display(f.addr), "addr": hex(f.addr), "c": Decompiler(P, f).c()}
+            d = Decompiler(P, f)
+            return {"name": P.display(f.addr), "addr": hex(f.addr), "c": d.c(), "vars": sorted(d.variables)}
         return {"name": P.display(f.addr), "addr": hex(f.addr), "dot": render.to_dot(P, f, detail=arg("detail", "0") == "1")}
     if route == "hex":
         a = P.resolve(arg("addr") or arg("func"))
@@ -324,6 +325,9 @@ def _api_doc(route, q, arg, P):
         return _addrinfo(P, P.resolve(arg("addr")))
     if route == "search":
         return {"items": _search(P, arg("q", ""))}
+    if route == "patched":  # the whole file with the user's byte patches applied
+        return {"name": P.display_name, "data": base64.b64encode(edits.patched_bytes(P)).decode(),
+                "note": edits.signature_note(P)}
     if route == "export":  # the analysis database (annotations are bound to this exact analysis identity)
         return {"rdis_db": 1, "name": P.display_name, "arch": P.arch.name, **_db_dict(P)}
     raise NotFound(f"unknown route: {route}")
@@ -352,6 +356,7 @@ def _db_dict(P):
         "types": {str(k): v for k, v in P.user_types.items()},
         "procs": sorted(P.user_procs),
         "removed": sorted(P.removed_procs),
+        **({"edits": edits.dump(P)} if hasattr(P, "func_edits") else {}),
     }
 
 
@@ -500,6 +505,8 @@ def post(route, body, raw=None, query=None):
                 P.create_function(int(a))
             for a in body.get("removed", []):
                 P.remove_function(int(a))
+            if hasattr(P, "func_edits"):
+                edits.restore(P, body.get("edits"))
             _persist(P)
         return {"ok": True}
     with P._analysis_lock:   # edits and the console touch the overlay and shared caches: serialize

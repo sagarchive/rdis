@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   hardening:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -148,7 +148,7 @@ jobs:
           python -m unittest -v tests.test_emulate tests.test_fuzz_smoke
 
   browser-cfg:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -210,7 +210,7 @@ jobs:
           retention-days: 30
 
   macos-regression:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -232,15 +232,23 @@ jobs:
             --constraints-file constraints/baseline-ci.txt \
             --constraints-file "$CONSTRAINTS_OVERLAY" \
             --job macos-regression \
-            --command "python tests/run_baseline.py --profile macos-arm64 --output-dir artifacts/baseline/run --environment-manifest artifacts/baseline/manifest.json" \
+            --command "python tests/run_baseline.py --profile portable --output-dir artifacts/baseline/run --environment-manifest artifacts/baseline/manifest.json" \
             --command "python tests/concurrency_test.py http://127.0.0.1:8781"
       - name: Run reproducible macOS baseline corpus
         run: |
           python tests/run_baseline.py \
             --manifest tests/baseline_corpus.json \
-            --profile macos-arm64 \
+            --profile portable \
             --output-dir artifacts/baseline/run \
             --environment-manifest artifacts/baseline/manifest.json
+      # The rest of the corpus's macos-arm64 profile, run directly: that profile pins the /bin/ls of
+      # one macOS release, which a hosted runner cannot keep. The benchmark records the hash it used.
+      - name: Product self-check
+        run: python tests/test_rdis.py
+      - name: Execution-checked decompiler suite
+        run: python tests/maturity.py
+      - name: Benchmark analysis of the system ls
+        run: python tests/benchmark_analysis.py /bin/ls --arch arm64 --repeat 3 --output artifacts/baseline/run/benchmark-arm64-ls.json
       - name: Stress multi-visitor isolation and deterministic analysis
         run: |
           rdis-gui --multi-user --host 127.0.0.1 --port 8781 --no-open >/tmp/rdis-server.log 2>&1 &
@@ -264,6 +272,9 @@ jobs:
             cat /tmp/rdis-server-rss.log || true
             exit 1
           fi
+
+      - name: Run Mach-O unit suites
+        run: python -m unittest -v tests.test_function_boundaries tests.test_edits tests.test_structuring tests.test_behavior tests.test_bundle_pkg tests.test_gobin tests.test_interproc_returns tests.test_iocs tests.test_new_mcp_tools tests.test_return_inference tests.test_sig_db_tools tests.test_string_refs
 
       - name: Collect macOS baseline and concurrency artifacts
         if: always()

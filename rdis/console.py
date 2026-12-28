@@ -5,6 +5,8 @@
     decompile main       callgraph main [both|callers|callees] [depth]
     procs net              strings http
     mark P 0x1000        bookmark main          info
+    proto main "int main(int argc, char **argv)"       struct "struct node { int id; struct node *next; };"
+    var main local_10 count [int32_t]                  patch 0x1000 1f 20 03 d5 | patch 0x1000 nop 4 | patch
 
 `py <expr>` evaluates Python against the open document only when the server was started with
 --allow-python (local use). It is off by default: on a shared/online server it would be remote
@@ -54,6 +56,33 @@ def run(prog, line, allow_python=False):
         return _dispatch(prog, cmd, args)
     except (KeyError, ValueError, IndexError) as e:
         return {"output": f"{cmd}: {e}"}
+
+
+def _edit(prog, cmd, args, need):
+    """User types, variable names and byte patches (edits.py)."""
+    from . import edits
+    if cmd == "struct":
+        name, fields, size = edits.declare_struct(prog, " ".join(args))
+        return {"output": f"struct {name}: {len(fields)} fields, {size} bytes", "changed": True}
+    if cmd == "patch" and not args:
+        return {"output": "\n".join(f"{a:#x}  {d.hex(' ')}" for a, d in getattr(prog, "patches", {}).items()) or "no patches"}
+    a = prog.resolve(need(0))
+    if cmd == "patch":
+        if len(args) == 1:
+            raise ValueError("usage: patch ADDR HEX... | patch ADDR nop SIZE | patch ADDR clear")
+        data = b"" if args[1] == "clear" else edits.nops(prog, a, int(need(2), 0)) if args[1] == "nop" \
+            else bytes.fromhex(" ".join(args[1:]))
+        edits.patch(prog, a, data)
+        return {"output": f"patched {len(data)} bytes at {a:#x} (written on export)" if data else f"removed the patch at {a:#x}",
+                "changed": True}
+    f = prog.function_at(a)
+    if f is None:
+        raise ValueError(f"no procedure at {a:#x}")
+    if cmd == "proto":
+        edits.set_prototype(prog, f.addr, " ".join(args[1:]))
+        return {"output": f"{f.addr:#x}: {prog.func_edits[f.addr].get('proto', 'prototype cleared')}", "changed": True}
+    edits.set_variable(prog, f.addr, need(1), need(2), " ".join(args[3:]) or None)
+    return {"output": f"{args[1]} -> {' '.join(args[2:])}", "changed": True}
 
 
 def _dispatch(prog, cmd, args):
@@ -144,6 +173,8 @@ def _dispatch(prog, cmd, args):
         else:
             raise ValueError("kind must be D, A, C, P or U")
         return {"output": f"marked {a:#x} as {kind}", "changed": True, "goto": hex(a)}
+    if cmd in ("proto", "var", "struct", "patch"):
+        return _edit(prog, cmd, args, need)
     if cmd == "bookmark":
         a = prog.resolve(need(0))
         on = a not in prog.bookmarks

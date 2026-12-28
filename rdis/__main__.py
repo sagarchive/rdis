@@ -33,6 +33,25 @@ def build(args, path):
     return prog
 
 
+def run_patch(a, prog):
+    from . import edits
+    try:
+        for item in a.patch or ():
+            where, sep, what = item.partition("=")
+            if not sep:
+                raise ValueError(f"expected ADDR=HEX or ADDR=nop:SIZE, got {item!r}")
+            addr = prog.resolve(where)
+            edits.patch(prog, addr, edits.nops(prog, addr, int(what[4:], 0)) if what.startswith("nop:")
+                        else bytes.fromhex(what))
+        out = edits.export_patched(prog, a.patch_out)
+    except (ValueError, KeyError, OSError) as e:
+        sys.exit(f"rdis: {e}")
+    print(f"wrote {out} with {len(prog.patches)} patch(es)")
+    note = edits.signature_note(prog)
+    if note:
+        print(f"note: {note}")
+
+
 def run_diff(a, prog):
     from . import diff as diffmod
     other = build(a, a.diff)
@@ -293,6 +312,9 @@ def main(argv=None):
     p.add_argument("--emulate", metavar="ARGS", help="run -f/--func in the P-code emulator with comma-separated "
                    "integer arguments (e.g. 7,0x10); stops with an error on anything it cannot model")
     p.add_argument("--max-steps", type=int, default=1_000_000, help="instruction budget for --emulate")
+    p.add_argument("--patch", action="append", metavar="ADDR=HEX", help="change bytes in a copy of the binary: ADDR=HEX, "
+                   "or ADDR=nop:SIZE; repeatable, together with patches saved for this binary; needs --patch-out")
+    p.add_argument("--patch-out", metavar="FILE", help="new file for the patched copy (never overwrites)")
     p.add_argument("--go", action="store_true", help="Go binary analysis: build-info (Go version, module path, deps) and pclntab function table")
     p.add_argument("--triage", action="store_true", help="entropy, packing indicators and runtime identification (evidence, not verdicts)")
     p.add_argument("--diff", metavar="OTHER", help="match this binary's functions against another build of it")
@@ -301,6 +323,8 @@ def main(argv=None):
     p.add_argument("--min-confidence", type=float, default=0.9, help="annotation transfer threshold (default 0.9)")
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
+    if a.patch and not a.patch_out:
+        p.error("--patch needs --patch-out FILE")
     if a.transfer and not a.diff:
         p.error("--transfer requires --diff")
     if a.callgraph and not a.func:
@@ -344,6 +368,8 @@ def main(argv=None):
             return run_tool(a, prog)
         if a.diff:
             return run_diff(a, prog)
+        if a.patch_out:
+            return run_patch(a, prog)
         if a.sig or a.sig_make:
             return run_signatures(a, prog)
     except (KeyError, ValueError) as e:

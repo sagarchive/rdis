@@ -13,6 +13,7 @@ import warnings
 
 import capstone as cs
 
+from . import edits
 from .arch import CALL, RET, JMP, CJMP, IJMP
 from .demangle import demangle_all
 from .objc import ObjC
@@ -218,6 +219,7 @@ class Program:
         self.bookmarks = set()
         self.user_types = {}   # addr -> 'data' | 'ascii' | 'code'
         self.user_procs, self.removed_procs = set(), set()
+        self.func_edits, self.protos, self.structs, self.patches = {}, {}, {}, {}   # see edits.py
         self.jni_natives = {}  # fn addr -> (java name, signature, thumb) from RegisterNatives tables
 
     def overlay(self):
@@ -230,6 +232,7 @@ class Program:
         o.functions = dict(self.functions)  # own map (shares Block objects, read-only during lift)
         o.names = dict(self.names)
         o.user_names, o.comments, o.user_types = {}, {}, {}
+        o.func_edits, o.protos, o.structs, o.patches = {}, {}, {}, {}
         o.bookmarks, o.user_procs, o.removed_procs = set(), set(), set()
         o._fidx_key = None                  # its own function_at index (functions map differs)
         o._shared = self                    # the analysis whose lock serializes cache fills
@@ -433,6 +436,7 @@ class Program:
             "types": {str(k): v for k, v in self.user_types.items()},
             "procs": sorted(self.user_procs),
             "removed": sorted(self.removed_procs),
+            "edits": edits.dump(self),
         }
         target = os.path.abspath(os.fspath(path))
         directory = os.path.dirname(target) or os.curdir
@@ -529,6 +533,7 @@ class Program:
                 self.create_function(a)
         for a in addrs("removed")[:4096]:
             self.remove_function(a)
+        edits.restore(self, data.get("edits"))
         return self
 
     def rdb_path(self):
@@ -538,7 +543,6 @@ class Program:
         if os.access(d, os.W_OK):
             return self.image.path + ".rdb"
         store = os.environ.get("RDIS_DB_DIR", os.path.join(os.getcwd(), ".rdis_db"))
-        os.makedirs(store, exist_ok=True)
         tag = hashlib.sha1(os.path.abspath(self.image.path).encode()).hexdigest()[:12]
         return os.path.join(store, f"{os.path.basename(self.image.path)}.{tag}.rdb")
 

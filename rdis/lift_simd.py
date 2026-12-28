@@ -17,6 +17,9 @@ from . import neon, sse
 NA = object()
 
 
+_INVERSE_CC = {a: b for x, y in (("eq", "ne"), ("gt", "le"), ("ge", "lt"), ("hi", "ls"), ("hs", "lo"), ("mi", "pl"))
+               for a, b in ((x, y), (y, x))}
+
 def _uint(bits):
     return {8: "uint8_t", 16: "uint16_t", 32: "uint32_t", 64: "uint64_t"}.get(bits, "uint64_t")
 
@@ -348,10 +351,11 @@ def _arm(lf, i, regs):
         s = op(1)
         alt = {"cinc": lf._bin(s, "+", "1"), "cinv": f"~{lf._paren(s)}", "cneg": lf._neg(s)}[m]
         return lf._assign(ops[0], f"({cond}) ? {alt} : {s}", i, regs)
-    if m in ("ccmp", "ccmn") and len(ops) >= 2:
-        # conditional compare chains a second test onto the first (a && b / a || b); keep the newest
-        # comparison so the branch still reads as a real condition.
-        regs["__cmp__"] = ("cmp" if m == "ccmp" else "cmn", [op(0), op(1)])
+    if m in ("ccmp", "ccmn", "fccmp", "fccmpe") and len(ops) >= 3:
+        # flags = previous condition holds ? compare(a, b) : the immediate NZCV (see _cc_expr)
+        prev, cc = regs.get("__cmp__"), lf._cc_name(i)
+        regs["__cmp__"] = ("ccmn" if m == "ccmn" else "ccmp",
+                           [lf._cc_expr(prev, cc), lf._cc_expr(prev, _INVERSE_CC[cc]), op(0), op(1)], ops[2].imm)
         return None
     if m in ("adc", "sbc", "adcs", "sbcs", "ngc", "ngcs") and len(ops) >= 2:
         c = _carry_arm(lf, regs)
