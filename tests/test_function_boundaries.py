@@ -4,6 +4,7 @@ The hand-encoded cases are independent of any compiler. Each failed before the f
 the decoder run into the next function). The compiled case uses the symbol table of the unstripped build as the
 oracle; tests/boundary_check.py measures the same property on real system binaries."""
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -138,6 +139,25 @@ class CompiledOracle(unittest.TestCase):
                     for here, nxt in zip(starts, starts[1:]):
                         self.assertIn(here, p.functions, hex(here))
                         self.assertLessEqual(p.functions[here].end, nxt, f"{here:#x} runs past {nxt:#x}")
+
+
+
+@unittest.skipUnless(sys.platform == "darwin", "needs the Mach-O toolchain")
+class UnwindSentinel(unittest.TestCase):
+    def test_end_of_unwind_table_is_not_a_function(self):
+        """__unwind_info ends with an entry at end-of-code + 1; it must not become a function."""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "a.c")
+            with open(src, "w") as f:
+                f.write('#include <stdio.h>\nvoid hello(void) { puts("hi"); }\nint main(void) { return 0; }\n')
+            for arch in ("arm64", "x86_64"):
+                with self.subTest(arch=arch):
+                    exe = os.path.join(tmp, arch)
+                    subprocess.run(["cc", "-O2", "-arch", arch, "-o", exe, src], check=True, capture_output=True)
+                    p = Program(open_image(exe, arch)).analyze()
+                    text = next(s for s in p.image.sections if s.name == "__text")
+                    self.assertNotIn(text.va + text.size + 1, p.functions)
+                    self.assertLessEqual({"_hello", "_main"}, {p.display(a) for a in p.functions})
 
 
 if __name__ == "__main__":

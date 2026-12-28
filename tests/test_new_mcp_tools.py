@@ -5,7 +5,7 @@ import shutil
 import tempfile
 import unittest
 
-from rdis.mcp_server import _handle
+from rdis.mcp_server import _handle, _prog
 
 
 class TestNewMcpTools(unittest.TestCase):
@@ -15,6 +15,8 @@ class TestNewMcpTools(unittest.TestCase):
         cls.tmpdir = tempfile.mkdtemp()
         cls.binary = os.path.join(cls.tmpdir, "ls")
         shutil.copy("/bin/ls", cls.binary)
+        # any call instruction will do; the address differs between macOS releases
+        cls.call_addr = hex(min(src for refs in _prog(cls.binary).xrefs.values() for src, kind in refs if kind == "call"))
 
     @classmethod
     def tearDownClass(cls):
@@ -30,9 +32,7 @@ class TestNewMcpTools(unittest.TestCase):
 
     def test_xrefs_from_returns_non_error(self):
         """xrefs_from returns a non-error result with documented shape."""
-        # Use an instruction address known to have xrefs (from first function)
-        # 0x1000009a8 is a call instruction in the first function of /bin/ls
-        result = self._call("xrefs_from", path=self.binary, addr="0x1000009a8")
+        result = self._call("xrefs_from", path=self.binary, addr=self.call_addr)
         payload = self._payload(result)
 
         # Check documented shape
@@ -49,9 +49,7 @@ class TestNewMcpTools(unittest.TestCase):
 
     def test_xrefs_from_has_meaningful_value(self):
         """xrefs_from returns at least one meaningful value on /bin/ls."""
-        # Use an instruction address known to have outgoing xrefs
-        # 0x1000009a8 is a call instruction in the first function of /bin/ls
-        result = self._call("xrefs_from", path=self.binary, addr="0x1000009a8")
+        result = self._call("xrefs_from", path=self.binary, addr=self.call_addr)
         payload = self._payload(result)
 
         # Should have at least one xref
@@ -64,7 +62,7 @@ class TestNewMcpTools(unittest.TestCase):
             self.assertIn(xref["type"], ("call", "tail", "jmp", "data"))
             
             # The 'from' address should match our query address
-            self.assertEqual(xref["from"], "0x1000009a8")
+            self.assertEqual(xref["from"], self.call_addr)
 
     def test_exports_returns_non_error(self):
         """exports returns a non-error result with documented shape."""

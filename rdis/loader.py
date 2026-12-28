@@ -226,7 +226,12 @@ def _arm_array_modes(b):
 def _symbols(b):
     base = b.imagebase if isinstance(b, (lief.MachO.Binary, lief.PE.Binary)) else 0
     out = {}
+    # __unwind_info closes with a sentinel (end of code + 1) that LIEF lists as a function
+    unwind = b.unwind_functions if isinstance(b, lief.MachO.Binary) else ()
+    sentinel = max((f.address for f in unwind), default=None)
     for f in b.functions:  # symbols + LC_FUNCTION_STARTS / .eh_frame / PE exception table
+        if f.address == sentinel and not f.name:
+            continue
         a = f.address + (base if 0 < f.address < base else 0)
         if f.name:
             out[a] = _str(f.name)
