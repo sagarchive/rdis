@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   hardening:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -148,7 +148,7 @@ jobs:
           python -m unittest -v tests.test_emulate tests.test_fuzz_smoke
 
   browser-cfg:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -210,7 +210,7 @@ jobs:
           retention-days: 30
 
   macos-regression:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
