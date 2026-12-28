@@ -475,6 +475,13 @@ def run_baseline(
     entries, entry_results = verify_entries(manifest, root, host)
     roots, commands = selected_commands(manifest, host, requested_profiles)
 
+    # A pinned system binary matters only to the commands that read it: a profile that never opens it
+    # must not fail because this host runs another OS release. The mismatch stays in the summary.
+    used = {identifier for command in commands for identifier in command.get("requires_entries", [])}
+    for item in entries:
+        if item["kind"] == "host-system-binary" and item["id"] not in used:
+            item["required"] = False
+
     environment_link: Dict[str, Any] = {"provided": False}
     errors: List[str] = []
     if environment_manifest_path is not None:
