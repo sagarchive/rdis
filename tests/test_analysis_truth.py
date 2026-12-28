@@ -832,7 +832,7 @@ class MachOFunctionDiscoveryPrecisionRecallTests(unittest.TestCase):
                     "-fno-stack-protector",
                     "-fno-unwind-tables",
                     "-fno-asynchronous-unwind-tables",
-                    "-nostdlib",
+                    "-nostartfiles",       # newer linkers require libSystem, so -nostdlib is refused
                     "-Wl,-e,_truth_entry",
                     "-Wl,-no_function_starts",
                     str(source),
