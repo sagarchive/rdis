@@ -120,6 +120,15 @@ int main(void) { return 0; }
         self.assertIn("int64_t", c)
         self.assertNotIn("void ", c.split("{")[0])  # return type not void
 
+    def test_tail_called_strlen_is_returned(self):
+        """size_t f(const char*s){return strlen(s);} becomes a tail call; its result is still the return value."""
+        for arch in ("arm64", "x86_64"):
+            c = compile_and_decompile("#include <string.h>\nsize_t f(const char *s) { return strlen(s); }\n"
+                                      "int main(void) { return 0; }\n", arch=arch, opt="-O2")
+            with self.subTest(arch=arch):
+                self.assertNotIn("void ", c.split("{")[0])
+                self.assertIn("return strlen(", c)
+
     def test_strerror_result_not_returned_stays_void(self):
         """void g(int n){ char*e=strerror(n); fputs(e,stderr); } stays void."""
         c_src = """

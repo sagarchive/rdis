@@ -11,7 +11,8 @@ import hashlib, json, os, re, sys, threading, traceback
 from collections import OrderedDict
 
 from .loader import open_image
-from . import cache, render
+from . import cache, edits, render
+from .analysis import Program
 from .decompile import Decompiler
 
 _CACHE_MAX = 16
@@ -39,6 +40,8 @@ def _prog(path, arch=None, loader=None, base=None):
     if base is not None:
         opts["base"] = base
     result = cache.analyze(open_image(absolute, arch=arch, **opts))
+    if isinstance(result, Program):
+        result.load(result.rdb_path())      # earlier annotations: a later save must not drop them
     with _CACHE_LOCK:
         cached = _CACHE.get(key)
         if cached is not None:
@@ -337,6 +340,48 @@ def t_set_type(path, addr, kind, arch=None, **k):
     p.save(p.rdb_path())
     return {"ok": True}
 
+def _func_addr(p, func):
+    a = p.resolve(func)
+    f = p.function_at(a)
+    return f.addr if f else a
+
+def t_set_prototype(path, func, prototype, arch=None, **k):
+    p = _prog(path, arch, **k)
+    a = _func_addr(p, func)
+    edits.set_prototype(p, a, prototype)
+    p.save(p.rdb_path())
+    return {"ok": True, "addr": hex(a), "name": p.display(a), "prototype": p.func_edits[a].get("proto", "")}
+
+def t_set_variable(path, func, name, new_name=None, type=None, arch=None, **k):
+    if not new_name and not type:
+        raise ValueError("give new_name, type, or both")
+    p = _prog(path, arch, **k)
+    a = _func_addr(p, func)
+    edits.set_variable(p, a, name, new_name, type)
+    p.save(p.rdb_path())
+    return {"ok": True, "addr": hex(a), "name": new_name or name}
+
+def t_declare_struct(path, declaration, arch=None, **k):
+    p = _prog(path, arch, **k)
+    name, fields, size = edits.declare_struct(p, declaration)
+    p.save(p.rdb_path())
+    return {"ok": True, "name": name, "size": size,
+            "fields": [{"offset": at, "type": t, "name": n, "size": w} for at, (t, w, n, _) in fields.items()]}
+
+def t_patch_bytes(path, addr, bytes=None, nop=None, arch=None, **k):
+    if (bytes is None) == (nop is None):
+        raise ValueError("give either bytes (hex; empty removes the patch) or nop (a size)")
+    p = _prog(path, arch, **k)
+    a = p.resolve(addr)
+    edits.patch(p, a, edits.nops(p, a, nop) if bytes is None else bytearray.fromhex(bytes))
+    p.save(p.rdb_path())
+    return {"ok": True, "patches": [{"addr": hex(x), "bytes": d.hex()} for x, d in p.patches.items()]}
+
+def t_export_patched(path, output, arch=None, **k):
+    p = _prog(path, arch, **k)
+    out = edits.export_patched(p, output)
+    return {"ok": True, "output": out, "patches": len(p.patches), "note": edits.signature_note(p)}
+
 def t_bookmarks(path, addr=None, on=True, arch=None, **k):
     p = _prog(path, arch, **k)
     if addr is not None:
@@ -592,6 +637,16 @@ TOOLS = {
                           {"path": "string", "addr": "string", "arch": "string?"}),
     "set_type": (t_set_type, "Mark an address as data, ascii or code (empty clears).",
                  {"path": "string", "addr": "string", "kind": "string", "arch": "string?"}),
+    "set_prototype": (t_set_prototype, "Set a function's C prototype, e.g. `int find(const char *name, int n)`: names, parameter and return types, used at every call too. Empty clears it.",
+                      {"path": "string", "func": "string", "prototype": "string", "arch": "string?"}),
+    "set_variable": (t_set_variable, "Rename a variable shown in a function's pseudo-code, and/or set the type of a stack local.",
+                     {"path": "string", "func": "string", "name": "string", "new_name": "string?", "type": "string?", "arch": "string?"}),
+    "declare_struct": (t_declare_struct, "Declare or replace a struct, e.g. `struct node { int id; struct node *next; };`, for use in prototypes and local types.",
+                       {"path": "string", "declaration": "string", "arch": "string?"}),
+    "patch_bytes": (t_patch_bytes, "Record a byte patch: hex `bytes` (empty removes it) or `nop` = size to fill with no-ops. The original file is never changed; see export_patched.",
+                    {"path": "string", "addr": "string", "bytes": "string?", "nop": "integer?", "arch": "string?"}),
+    "export_patched": (t_export_patched, "Write a copy of the binary with all patches applied to a new file (never overwrites).",
+                       {"path": "string", "output": "string", "arch": "string?"}),
     "bookmarks": (t_bookmarks, "List bookmarks; with addr, add (on=true) or remove one.",
                   {"path": "string", "addr": "string?", "on": "boolean?", "arch": "string?"}),
     "jump_tables": (t_jump_tables, "Recovered switch jump tables (case -> target).",
@@ -619,7 +674,8 @@ TOOLS = {
 }
 
 
-WRITES = {"rename", "comment", "rename_many", "define_function", "undefine_function", "set_type", "bookmarks", "sig_db_build"}
+WRITES = {"rename", "comment", "rename_many", "define_function", "undefine_function", "set_type", "bookmarks", "sig_db_build",
+          "set_prototype", "set_variable", "declare_struct", "patch_bytes", "export_patched"}
 COMMON = {"loader": "string?", "base": "any?"}
 _TYPES = {"string": str, "integer": int, "array": list, "boolean": bool, "object": dict}
 

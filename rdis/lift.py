@@ -95,6 +95,19 @@ _LIBC_VALUE_RETURNS = {
     "rand",
 }
 
+# calls that do nothing but compute their result: a void function has no reason to end in one
+_RESULT_ONLY = {"strlen", "strnlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "strcoll", "strspn", "strcspn",
+                "memcmp", "atoi", "atol", "atoll", "strtol", "strtoul", "strtoll", "strtoull", "toupper", "tolower",
+                "isalpha", "isdigit", "isspace", "isprint", "isalnum", "isupper", "islower", "isxdigit", "ispunct"}
+
+
+def _nzcv_holds(nzcv, cc):
+    """Is arm64 condition `cc` true for these four flag bits (N=8, Z=4, C=2, V=1)?"""
+    n, z, c, v = (bool(nzcv & b) for b in (8, 4, 2, 1))
+    base = {"eq": z, "ne": not z, "hs": c, "lo": not c, "mi": n, "pl": not n, "hi": c and not z,
+            "ls": not c or z, "ge": n == v, "lt": n != v, "gt": not z and n == v, "le": z or n != v}
+    return base.get(cc, not z)
+
 
 def m_is_cmp(i):
     return i.mnemonic in ("cmp", "test")
@@ -133,6 +146,11 @@ class Lifter:
         self._objc_self = name if name.startswith(("-[", "+[")) else None
         self._infer_types(func)
         self._temps, self._tmpn = set(), 0  # reset per function
+        proto = self._user_proto(func)
+        if proto:
+            params = [f"{t}{'' if t.endswith('*') else ' '}{self._canon(reg)}" for t, _, reg in proto.params]
+            params += ["..."] if proto.variadic else []
+            return f"{self._rettype} {name}({', '.join(params) or 'void'})"
         params = [f"{self._argtype(a)} {a}" for a in self._args()]
         params += [f"{'float' if r in self._ffloat else 'double'} {r}" for r in self._fargs()]
         return f"{self._rettype} {name}({', '.join(params) or 'void'})"
@@ -189,7 +207,18 @@ class Lifter:
     def preamble(self, counts):
         """Vector type/helper definitions, then the structs recovered for pointer arguments."""
         out = neon.decls(self, counts)
-        for name, flds in sorted(getattr(self, "_structs", {}).items()):
+        user = getattr(self.prog, "structs", {})
+        want = [n for n in user if counts.get(n) or any(f"struct {n} *" in t for t in
+                (*self._argtypes.values(), *self._localtype.values(), self._rettype))]
+        for name in want:                       # by-value members need their definition first
+            want += [n for n in (t[7:] for t, *_ in user[name][1].values() if t.startswith("struct ") and t[-1] != "*")
+                     if n not in want]
+        for name in [n for n in user if n in want]:
+            lines = [f"struct {name} {{"]
+            for at, (t, _, field, count) in user[name][1].items():
+                lines.append(f"    {t}{'' if t.endswith('*') else ' '}{field}{f'[{count}]' if count else ''};   /* +{at:#x} */")
+            out += lines + ["};", ""]
+        for name, flds in sorted((n, f) for n, f in getattr(self, "_structs", {}).items() if n not in user):
             lines, pos = [f"struct {name} {{   /* recovered from field accesses */"], 0
             for disp, (t, w) in sorted(flds.items()):
                 if disp < pos:
@@ -255,7 +284,8 @@ class Lifter:
                     pr = typelib.proto(self.prog.display(ct)) if ct is not None and ct not in self.prog.functions else None
                     # `b _strdup`: we return what it returns. Only pointer/float results count:
                     # void functions routinely tail-call printf/puts and drop the int.
-                    if tail and pr and (pr[0].endswith("*") or pr[0] in ("double", "float")):
+                    if tail and pr and (pr[0].endswith("*") or pr[0] in ("double", "float")
+                                        or self.prog.display(ct).lstrip("_") in _RESULT_ONLY):
                         if pr[0] in ("double", "float"):
                             fret_value, fp_votes, fret_single = True, fp_votes + 1, pr[0] == "float"
                         else:
@@ -393,6 +423,13 @@ class Lifter:
                 self._argtypes[reg] = f"{pointee} *"
             else:
                 self._argtypes[reg] = "int64_t"
+        proto = self._user_proto(func)
+        if proto:
+            self._argtypes.update({reg: t for t, _, reg in proto.params if reg in self.arch.args})
+            for _, _, reg in proto.params:      # the user's type replaces the struct recovered for it
+                self._structs.pop(f"s_{func.addr:x}_{self._canon(reg)}", None)
+        for name, (_, flds, _, _) in getattr(self.prog, "structs", {}).items():
+            self._structs[name] = {at: f[:3] for at, f in flds.items()}
         # a register holding a copy of a pointer argument, defined exactly once, shares its type
         self._ptrvars = {dst: self._argtypes[args[root]] for dst, root in copies.items()
                          if defcount[dst] == 1 and dst not in args and self._argtypes.get(args[root], "").endswith("*")}
@@ -417,6 +454,9 @@ class Lifter:
         self._rettype = (libc_ret_type or tail_ptr or "int64_t") if ret_is_value else (("float" if fret_single else "double")
                                                                       if self._ret_fp else "void")
         self._ret_void = not (ret_is_value or self._ret_fp)
+        if proto:
+            self._rettype, self._ret_void = proto.ret, proto.ret == "void"
+            self._ret_fp = proto.ret in ("float", "double")
         # stack locals: name + type by width / address-taken
         for disp, w in localwidth.items():
             self._localname[disp] = f"local_{abs(disp):x}"
@@ -428,6 +468,11 @@ class Lifter:
         for disp in localptr:
             self._localname.setdefault(disp, f"local_{abs(disp):x}")
             self._localtype[disp] = self._localtype.get(disp, "int64_t")
+        types = getattr(self.prog, "func_edits", {}).get(func.addr, {}).get("types", {})
+        self._localtype.update({disp: types[n] for disp, n in self._localname.items() if n in types})
+
+    def _user_proto(self, func):
+        return getattr(self.prog, "protos", {}).get(func.addr)
 
     _MAX_RET_INFER_DEPTH = 8
 
@@ -618,9 +663,12 @@ class Lifter:
         if func is None:
             return None
         preds = [a for a, q in func.blocks.items() if b.addr in q.succs]
-        bc = self.__dict__.get("_block_cmp", {})
-        if not preds or any(q not in bc for q in preds):
-            return None                      # a predecessor not lifted yet (loop back edge)
+        bc = dict(self.__dict__.get("_block_cmp", {}))
+        for q in preds:
+            if q not in bc:                  # printed later (loop back edge, other arm): look ahead
+                bc[q] = self._peek_cmp(func.blocks[q])
+        if not preds:
+            return None
         if any(bc[q] is None for q in preds) or any(bc[q] != bc[preds[0]] for q in preds[1:]):
             return None                      # the paths disagree on (or lack) the flags
         cmp = bc[preds[0]]
@@ -629,6 +677,25 @@ class Lifter:
             wrote = self.__dict__.get("_block_wrote", {}).get(q, set())
             if any(re.search(rf"(?<![\w.]){re.escape(w)}\b", text) for w in wrote):
                 return None
+        return cmp
+
+    def _peek_cmp(self, b):
+        """The flags block `b` leaves, without emitting it. None if they depend on temps it would pin."""
+        if getattr(self, "_peeking", False):
+            return None
+        saved = {k: v.copy() if isinstance(v, (dict, set)) else v for k, v in self.__dict__.items()}
+        saved["_assignkinds"] = {k: set(v) for k, v in self.__dict__.get("_assignkinds", {}).items()}
+        self._peeking = True
+        try:
+            self.block(b)
+            cmp, stores = self._block_cmp.get(b.addr), self.__dict__.get("_block_wrote", {}).get(b.addr)
+        finally:
+            self.__dict__.clear()
+            self.__dict__.update(saved)
+        if cmp is None or any(isinstance(a, str) and self._TEMP.search(a) for a in cmp[1]):
+            return None
+        if stores:
+            self.__dict__.setdefault("_block_wrote", {}).setdefault(b.addr, stores)
         return cmp
 
     def _materialize(self, b, regs, out):
@@ -682,7 +749,8 @@ class Lifter:
         self.__dict__.setdefault("_block_wrote", {})[b.addr] = {dst[r] for r, _ in order}
         for r, val in order:
             vec = neon.is_vec(self, val)
-            if not vec and dst[r] in hint:          # scalar write into a vector web: lane 0, rest 0
+            # scalar write into a vector web, or integer bits a `double` could not hold: lane 0, rest 0
+            if not vec and (dst[r] in hint or r in getattr(self, "_intbits", ())):
                 t = getattr(self, "_lastview", {}).get(r, "f64x2")
                 self.__dict__.setdefault("_vtypes", set()).add(t)
                 val, vec = f"(v128)({t}){{{val}}}", True
@@ -825,6 +893,10 @@ class Lifter:
         self._argcount = (max(used) + 1) if used else 0
         self._fargcount = (max(fused) + 1) if fused else 0
         self._ffloat = {self.arch.fargs[n] for n in range(self._fargcount) if self.arch.fargs[n] in single}
+        proto = self._user_proto(func)
+        if proto:
+            self._argcount, self._fargcount = proto.ints, proto.floats
+            self._ffloat = {reg for t, _, reg in proto.params if t == "float"}
 
     _READS_DST = ("st", "fcmp", "fccmp", "cmp", "tst", "ccmp", "mla", "mls", "fmla", "fmls", "bsl",
                   "bit", "bif", "ins", "sli", "sri", "xtn2", "uaddw", "saddw")
@@ -994,8 +1066,10 @@ class Lifter:
             ra = i.regs_access()
         except Exception:
             return {self._canon(t) for t in self._mentioned(i)}, set()
-        return ({self._canon(i.reg_name(r)) for r in ra[0]},
-                {self._canon(i.reg_name(r)) for r in ra[1]})
+        reads = {self._canon(i.reg_name(r)) for r in ra[0]}
+        if self.x86 and i.mnemonic.startswith("cmov"):   # keeps the old value when false; capstone omits it
+            reads.add(self._canon(i.reg_name(i.operands[0].reg)))
+        return reads, {self._canon(i.reg_name(r)) for r in ra[1]}
 
     def _args(self):
         return self.arch.args[:self._argcount]
@@ -1074,8 +1148,12 @@ class Lifter:
             return self._assign(i.operands[0], f"({cond}) ? 1 : 0", i, regs)
         if self.x86 and m.startswith("cmov"):  # cmovcc dst, src: dst = cond ? src : dst
             cond = self._cc_expr_x86(regs.get("__cmp__"), m[4:])
-            return self._assign(i.operands[0],
-                                f"({cond}) ? {self._op(i.operands[-1], i, regs)} : {self._op(i.operands[0], i, regs)}",
+            vals = [self._op(o, i, regs) for o in (i.operands[-1], i.operands[0])]
+            if self._reg_width(i.operands[0], i) == 4:   # a 32-bit select: constants sign-extended
+                nums = [self._num(v) for v in vals]
+                vals = [self._lit(n - (1 << 32)) if n is not None and 1 << 31 <= n < 1 << 32 else v
+                        for n, v in zip(nums, vals)]
+            return self._assign(i.operands[0], f"({cond}) ? {vals[0]} : {vals[1]}",
                                 i, regs)
         if self._is_frame_noise(i):
             return None
@@ -1131,6 +1209,8 @@ class Lifter:
         # so later uses reference the temp rather than re-emitting (and re-"calling") it.
         self._out.append(f"{self._pin_name()} = {call};")
         pr = typelib.proto(name) if target is None or target not in self.prog.functions else None
+        proto = getattr(self.prog, "protos", {}).get(target)
+        pr = (proto.ret,) if proto else pr
         if pr and pr[0] not in ("void", "int32_t", "int64_t", "uint32_t", "uint64_t", "uint8_t"):
             self.__dict__.setdefault("_temptype", {})[self._last_pin] = pr[0]   # char *, void *, double
         regs[self.arch.ret] = self._last_pin
@@ -1188,6 +1268,12 @@ class Lifter:
             fl = [n for n, r in enumerate(self.arch.fargs)
                   if self._changed(self._canon(r), regs) and regs[self._canon(r)] != pin]
             fargc = max(fl) + 1 if fl else 0
+        proto = getattr(self.prog, "protos", {}).get(target)
+        if proto:                                    # the user's order, plus the extras of a variadic call
+            extra = [a for a in self.arch.args[proto.ints:] if self._changed(a, regs)] if proto.variadic else []
+            last = self.arch.args.index(extra[-1]) + 1 if extra else 0
+            names = [self._canon(reg) for _, _, reg in proto.params] + list(self.arch.args[proto.ints:last])
+            return [regs.get(r, r) for r in names]
         fregs = [self._canon(r) for r in self.arch.fargs[:fargc]]
         return [regs.get(a, a) for a in self.arch.args[:argc]] + [regs.get(r, r) for r in fregs]
 
@@ -1301,7 +1387,9 @@ class Lifter:
             # x86 arithmetic sets the flags from its operation: sub/and behave like cmp/test,
             # everything else compares the result with zero (je/jne/js after add, shr, or ...).
             regs["__cmp__"] = ("cmp", [self._op(dst, i, regs), b]) if m == "sub" \
-                else ("test", [self._op(dst, i, regs), b]) if m == "and" else ("test", [val, val])
+                else ("test", [self._op(dst, i, regs), b]) if m == "and" \
+                else ("test", [val, val], self._bin(self._carry_u(val, dst, i), "<", self._carry_u(b, dst, i))) \
+                if m == "add" else ("test", [val, val])
             return self._assign(dst, val, i, regs)
         dst = ops[0]
         a = self._op(ops[1], i, regs)
@@ -1341,6 +1429,10 @@ class Lifter:
             inv = f"~{b}" if self._atomic(b) else f"~({b})"
             return self._assign(dst, self._bin(a, opsym[0], inv), i, regs)
         return self._assign(dst, self._wrap32(self._bin(a, opsym, b), m, dst, i), i, regs)
+
+    def _carry_u(self, v, dst, i):
+        """`v` as an unsigned value of the operation's width: a + b carries when the sum is below b."""
+        return f"({self._utype(self._reg_width(dst, i) * 8)}){v if self._atomic(v) else '(' + v + ')'}"
 
     _WRAPS = {"add", "sub", "adds", "subs", "mul", "imul", "madd", "msub", "mneg", "lsl", "shl", "sal",
               "neg", "negs", "inc", "dec"}
@@ -1673,8 +1765,10 @@ class Lifter:
                         "f32x4" if mm.endswith("ss") or mm.endswith("2ss") else "f64x2"
             if not self.x86 and raw[:1] in "bhsd" and raw[1:].isdigit():   # scalar view of a v reg
                 bits = {"b": 8, "h": 16, "s": 32, "d": 64}[raw[0]]
-                gpr_src = i.mnemonic == "fmov" and len(i.operands) > 1 and \
+                gpr_src = i.mnemonic == "fmov" and len(i.operands) > 1 and i.operands[1].type == reg_t and \
                     (i.reg_name(i.operands[1].reg) or "")[:1] in "wx"    # fmov d0, x8: integer bits
+                bitmoves = self.__dict__.setdefault("_intbits", set())   # FP registers holding integer bits
+                (bitmoves.add if gpr_src and val != "0" else bitmoves.discard)(name)
                 fp = bits >= 32 and not gpr_src and \
                     (i.mnemonic.startswith("f") or i.mnemonic in ("scvtf", "ucvtf", "ldr", "ldur"))
                 self.__dict__.setdefault("_lastview", {})[name] = f"{'f' if fp else 'u'}{bits}x{128 // bits}"
@@ -1720,7 +1814,7 @@ class Lifter:
                     v = f"(({t}){v if self._atomic(v) else '(' + v + ')'})[0]"
                 return v
             if op.type == x86.X86_OP_IMM:
-                return self._imm(op.imm, i)
+                return self._imm(op.imm, i, op.size == 4 and not i.mnemonic.startswith("mov"))
             if op.type == x86.X86_OP_MEM:
                 return self._mem(op, i, regs)
         else:
@@ -1745,7 +1839,8 @@ class Lifter:
                 return self._shifted(self._extended(v, getattr(op, "ext", 0)), op.shift.type, op.shift.value,
                                      4 if (i.reg_name(op.reg) or "x")[0] == "w" else 8)
             if op.type == a64.ARM64_OP_IMM:
-                v = self._imm(op.imm, i)
+                v = self._imm(op.imm, i, i.operands[0].type == a64.ARM64_OP_REG and not i.mnemonic.startswith("mov")
+                              and (i.reg_name(i.operands[0].reg) or "")[:1] == "w")
                 return self._shifted(v, op.shift.type, op.shift.value)  # e.g. mov x0, #1, lsl #16
             if op.type == a64.ARM64_OP_FP:
                 return repr(op.fp)
@@ -1774,12 +1869,16 @@ class Lifter:
             v = f"(int32_t){self._paren(v)}"
         return self._bin(v, {1: "<<", 3: ">>", 4: ">>", 2: "<<"}.get(kind, "<<"), str(amount))
 
-    def _imm(self, v, i):
+    def _imm(self, v, i, w32=False):
+        """`w32`: 32-bit arithmetic/compare, where values are kept sign-extended (see _wrap32). A plain
+        32-bit `mov` stays zero-extended: it also loads constants for 64-bit use (magic division)."""
         for r in self.arch.data_refs(i, {}):
             s = self.prog.strings().get(r)
             if s is not None and r == v:
                 return cstr_lit(s, 40)
         name = self.prog.display(v)
+        if w32 and not name and 1 << 31 <= v < 1 << 32:
+            v -= 1 << 32
         return cname(name) if name else (self._lit(v) if abs(v) > 9 or v < 0 else str(v))
 
     def _mem(self, op, i, regs):
@@ -1915,7 +2014,8 @@ class Lifter:
         if not t or not t.endswith("*"):
             return None
         base_reg = var
-        width = {"char *": 1, "short *": 2, "int *": 4, "int64_t *": 8}.get(t)
+        width = {"char *": 1, "short *": 2, "int *": 4, "int64_t *": 8, "int8_t *": 1, "uint8_t *": 1,
+                 "int16_t *": 2, "uint16_t *": 2, "int32_t *": 4, "uint32_t *": 4, "uint64_t *": 8}.get(t)
         if idx is not None:
             if width and scale == width and disp % width == 0:
                 i = idx if not disp else self._bin(idx, "+", str(disp // width))
@@ -1925,7 +2025,7 @@ class Lifter:
         if t.startswith("struct "):
             fld = getattr(self, "_structs", {}).get(t[7:].rstrip(" *"), {}).get(disp)
             if fld and (acc is None or acc == fld[1]):
-                return f"{base_reg}->field_{disp:x}"
+                return f"{base_reg}->{fld[2] if len(fld) > 2 else f'field_{disp:x}'}"
             return None                         # a narrower/wider view of a field: explicit deref
         if width and acc == width and disp % width == 0:
             return f"{base_reg}[{disp // width}]" if disp else f"*{base_reg}"
@@ -2007,6 +2107,10 @@ class Lifter:
         name, args = cmp[0], cmp[1]
         if name in ("cbz", "cbnz"):
             return f"{args[0] if args else '?'} {'==' if name == 'cbz' else '!='} 0"
+        if name in ("ccmp", "ccmn"):       # held ? (a cc b) : (does the immediate NZCV satisfy cc)
+            held, not_held, a, b = args
+            second = self._flag_cond(name[1:], [a, b], _ARM_CC.get(suffix, "!="), suffix in _UNSIGNED_CC)
+            return self._bin(not_held, "||", second) if _nzcv_holds(cmp[2], suffix) else self._bin(held, "&&", second)
         return self._flag_cond(name, args, _ARM_CC.get(suffix, "!="), suffix in _UNSIGNED_CC)
 
     # -- condition rendering ----------------------------------------------
@@ -2024,6 +2128,10 @@ class Lifter:
             (m.split(".")[-1] if "." in m else m[1:] if m.startswith("b") else "")
         if cmp is None:
             return "/* cond */ 1"
+        if cmp[0] in ("ccmp", "ccmn"):
+            return self._cc_expr(cmp, suffix)
+        if self.x86 and suffix in ("b", "ae") and cmp[0] == "test" and len(cmp) > 2:   # jb/jae after add: CF
+            return cmp[2] if suffix == "b" else f"!({cmp[2]})"
         return self._flag_cond(cmp[0], cmp[1], (_X86_CC if self.x86 else _ARM_CC).get(suffix, "!="),
                                suffix in _UNSIGNED_CC)
 

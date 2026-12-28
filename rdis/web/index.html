@@ -391,6 +391,8 @@ table.keys td:first-child{width:130px;color:var(--dim)}
         <svg width="14" height="12" viewBox="0 0 18 14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1 3a1.5 1.5 0 0 1 1.5-1.5h4l1.6 1.8h7.4A1.5 1.5 0 0 1 17 4.8V11a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 1 11z"/></svg>Open</button>
       <button class="lbtn" id="bExport" title="Save analysis database (renames, comments, bookmarks)">
         <svg width="14" height="14" viewBox="0 0 15 15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7.5 2v7.5M4.5 7l3 3 3-3M2.5 12.5h10"/></svg>Export</button>
+      <button class="lbtn" id="bPatched" title="Save a copy of the binary with your byte patches (console: patch ADDR HEX)">
+        <svg width="14" height="14" viewBox="0 0 15 15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 2.5h7l3 3v7h-10zM5 9.5l1.8 1.8L10.5 7"/></svg>Patched</button>
       <button class="lbtn" id="bImport" title="Load analysis database">
         <svg width="14" height="14" viewBox="0 0 15 15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7.5 9.5V2M4.5 5l3-3 3 3M2.5 12.5h10"/></svg>Import</button>
     </div>
@@ -889,19 +891,38 @@ function hlC(code) {
     return S.procByName.has(n) ? `<span class="fn" data-go="${esc(S.procByName.get(n))}">${esc(n)}</span>` : esc(n);
   });
 }
-function pseudoView(code, name, addr) {
+function pseudoView(code, name, addr, vars = []) {
   const lines = hlC(code).split("\n");
   $("#view").innerHTML = `<div class="pw"><div class="lns">${lines.map((_, i) => i + 1).join("<br>")}</div><pre class="c">${lines.join("\n")}</pre></div>`;
   $("#view").querySelectorAll("[data-go]").forEach(g => {
     g.onclick = () => go(g.dataset.go);
     g.oncontextmenu = e => { e.preventDefault(); S.sel = g.dataset.go; navMenu(e, g.dataset.go, g.textContent); };
   });
+  $("#view").querySelector("pre.c").ondblclick = () => {
+    const word = getSelection().toString().trim();
+    if (vars.includes(word)) variableDialog(addr, word);
+  };
   $("#view").scrollTop = 0;
   if (name) crumbs(name, addr, "");
 }
 async function showPseudo(addr) {
   const d = await api("pseudo", {func: addr});
-  pseudoView(d.c, d.name, d.addr);
+  pseudoView(d.c, d.name, d.addr, d.vars);
+}
+async function variableDialog(addr, cur) {
+  inputDialog(`Rename variable ${cur}`, "Name", cur, async name => {
+    if (!/^[A-Za-z_]\w*$/.test(name)) return log("a variable name must be a C identifier", "err");
+    try { const r = await post("command", {line: `var ${addr} ${cur} ${name}`});
+      log(r.output, r.changed ? "" : "err"); if (r.changed) { const y = $("#view").scrollTop; await show(); $("#view").scrollTop = y; } }
+    catch (e) { log(e.message, "err"); }
+  }, "variable name");
+}
+async function savePatched() {
+  if (!S.info) return;
+  try { const d = await api("patched"), a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([Uint8Array.from(atob(d.data), c => c.charCodeAt(0))]));
+    a.download = `${d.name}.patched`; a.click(); log(`saved ${a.download}${d.note ? " — " + d.note : ""}`, "ok"); }
+  catch (e) { log(e.message, "err"); }
 }
 function showDecl(it) { pseudoView(it.decl, it.name, ""); $("#crMode").textContent = "TYPE"; empty(false); }
 
@@ -1631,7 +1652,7 @@ function helpSheet() {
       <tr><td><span class="kbd">Esc</span> / <span class="kbd">⇧Esc</span></td><td>back / forward</td></tr>
       <tr><td><span class="kbd">⌘O</span></td><td>open file</td></tr>
       <tr><td><span class="kbd">⌘F</span></td><td>filter the navigator</td></tr>
-      <tr><td>double-click</td><td>follow symbol · rename label · comment instruction</td></tr>
+      <tr><td>double-click</td><td>follow symbol · rename label or pseudo-code variable · comment instruction</td></tr>
       <tr><td>right-click</td><td>context menu</td></tr>
     </table>
     <div class="actions"><button class="pbtn primary" id="hC">Close</button></div>`;
@@ -1656,6 +1677,7 @@ $("#bExport").onclick = async () => {
     a.download = `${S.info.name}.rdb.json`; a.click(); log(`saved analysis database ${a.download}`, "ok"); }
   catch (e) { log(e.message, "err"); }
 };
+$("#bPatched").onclick = savePatched;
 $("#bImport").onclick = () => { if (S.info) { $("#dbfile").value = ""; $("#dbfile").click(); } };
 $("#dbfile").onchange = async e => {
   const f = e.target.files[0]; if (!f) return;

@@ -266,7 +266,7 @@ jobs:
           fi
 
       - name: Run Mach-O unit suites
-        run: python -m unittest -v tests.test_function_boundaries tests.test_behavior tests.test_bundle_pkg tests.test_gobin tests.test_interproc_returns tests.test_iocs tests.test_new_mcp_tools tests.test_return_inference tests.test_sig_db_tools tests.test_string_refs
+        run: python -m unittest -v tests.test_function_boundaries tests.test_edits tests.test_structuring tests.test_behavior tests.test_bundle_pkg tests.test_gobin tests.test_interproc_returns tests.test_iocs tests.test_new_mcp_tools tests.test_return_inference tests.test_sig_db_tools tests.test_string_refs
 
       - name: Collect macOS baseline and concurrency artifacts
         if: always()
