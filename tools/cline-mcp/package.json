@@ -1,0 +1,12 @@
+{
+  "name": "cline-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Durable, per-project task orchestration between Claude (planner/reviewer) and Cline (worker) over MCP",
+  "scripts": {
+    "test": "node --test --test-timeout=60000 test/",
+    "check": "node --check server.mjs && node --check dashboard.mjs && for f in src/*.mjs test/*.mjs; do node --check $f || exit 1; done",
+    "dashboard": "node dashboard.mjs"
+  }
+}

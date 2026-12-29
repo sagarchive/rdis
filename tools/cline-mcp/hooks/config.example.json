@@ -1,0 +1,6 @@
+{
+  "projects": ["/ABSOLUTE/PATH/to/project"],
+  "log": "/ABSOLUTE/PATH/to/tools/cline-mcp/data/hook-events.jsonl",
+  "mode": "observe",
+  "decide": "hooks/inject.mjs"
+}
