@@ -517,6 +517,12 @@ class WasmBoundsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "header"):
             WasmModule(b"\0asm\x01")
 
+    def test_unsupported_version_is_rejected(self):
+        # The second header is a component: same magic, different binary layout.
+        for header in (b"\0asm\x02\0\0\0", b"\0asm\x0d\0\x01\0"):
+            with self.subTest(header=header), self.assertRaisesRegex(ValueError, "version"):
+                WasmModule(header)
+
     def test_section_length_cannot_extend_past_module(self):
         # Valid magic/version, section 1 claims five bytes but only one byte follows.
         data = b"\0asm\x01\0\0\0\x01\x05\x60"
@@ -765,6 +771,10 @@ class BrowserCFGSourceTests(unittest.TestCase):
 
 
 class RenderingSafetyTests(unittest.TestCase):
+    def test_dot_label_replaces_control_characters(self):
+        label = _dot_label("a\0b\x1b\x7f\tc\nd é")
+        self.assertEqual(label, "a b   c\\nd é")
+
     def test_dot_label_escapes_newlines_quotes_and_backslashes(self):
         source = "line one\nline two \"quoted\" \\\\ tail"
         label = _dot_label(source)
