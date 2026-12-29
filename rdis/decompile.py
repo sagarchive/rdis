@@ -528,15 +528,16 @@ class Decompiler:
     # RDIS_IR=1 routes every ISA through the IR (needs pypcode beyond MIPS/RISC-V).
     LEGACY = ("x86", "x86_64", "arm64", "arm")
 
-    def __init__(self, prog, func, engine=None, merge=None):
+    def __init__(self, prog, func, engine=None, merge=None, use_egraph=False):
         """`merge`: blocks a previous pass saw emit no statement (None on the first pass)."""
         import os
         from . import ir
         self.prog, self.func = prog, func
-        engine = engine or ("ir" if os.environ.get("RDIS_IR") == "1" or prog.arch.name not in self.LEGACY
-                            else "legacy")
+        self.use_egraph = bool(use_egraph)
+        engine = engine or ("ir" if self.use_egraph or os.environ.get("RDIS_IR") == "1"
+                            or prog.arch.name not in self.LEGACY else "legacy")
         self.engine = engine if engine == "legacy" or ir.IRLifter.supports(prog.arch) else "legacy"
-        self.lifter = ir.IRLifter(prog) if self.engine == "ir" else lift.Lifter(prog)
+        self.lifter = ir.IRLifter(prog, use_egraph=self.use_egraph) if self.engine == "ir" else lift.Lifter(prog)
         self.merge, self._pure = merge, set()
 
     _IDENT = re.compile(r"(?<![\w.])[A-Za-z_]\w*")  # not the x in 0x10
@@ -552,7 +553,7 @@ class Decompiler:
 
     def _again(self, merge):
         """Decompile once more with what this pass learned."""
-        d = Decompiler(self.prog, self.func, self.engine, merge)
+        d = Decompiler(self.prog, self.func, self.engine, merge, use_egraph=self.use_egraph)
         text = d._c()
         self.variables = getattr(d, "variables", ())
         return text

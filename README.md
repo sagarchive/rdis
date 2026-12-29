@@ -102,7 +102,9 @@ its path: `rdis-gui path/to/YourApp`. To update, run
 
 From source: `git clone https://github.com/sagarchive/rdis.git && cd rdis`, then `pip install .` inside
 the environment. Extras: `pip install '.[desktop]'` (native window), `pip install '.[ir]'`
-(optional `pypcode`/SLEIGH semantics for architectures mapped by RDIS). This reuses Ghidra's instruction semantics through a supported adapter; it does **not** add Ghidra's entire analysis/decompiler pipeline. RDIS's own typed IR is experimental, and its downstream data-flow, stack recovery, structuring and C rendering still need broader semantic parity evidence.
+(optional `pypcode`/SLEIGH semantics for architectures mapped by RDIS), `pip install '.[verify]'`
+(optional `z3-solver` for experimental `--verify` / MCP `verify_function`), and `pip install '.[egraph]'`
+(optional `egglog` for experimental `-d --egraph`). This reuses Ghidra's instruction semantics through a supported adapter; it does **not** add Ghidra's entire analysis/decompiler pipeline. RDIS's own typed IR is experimental, and its downstream data-flow, stack recovery, structuring and C rendering still need broader semantic parity evidence.
 
 Optional external tools unlock more: `swift-demangle`, `c++filt` (demangling), `dot` (rendered
 graphs), `lldb` (debugger).
@@ -132,6 +134,8 @@ python -m rdis BIN --go                                         # Go version, mo
 python -m rdis BIN --iocs                                       # URLs, domains, IPs, test hosts, exec and persistence strings
 python -m rdis BIN --behavior                                   # capabilities with the evidence behind each
 python -m rdis BIN -f hash --emulate 0x1234                     # run a function in the P-code emulator
+python -m rdis BIN -f foo --verify [--json]                     # experimental: prove IR matches P-code with Z3 (loop-free arm64/x86-64, no calls/FP; checks IR engine, not default arm64/x86-64 output)
+python -m rdis BIN -f foo -d --egraph                           # experimental: decompile through the IR engine with egglog bitvector simplification (needs [ir] and [egraph])
 python -m rdis LIB --sig-make lib.sig                           # signatures from a binary with symbols
 python -m rdis STRIPPED --sig lib.sig                           # name its unnamed functions from them
 python -m rdis OLD --diff NEW --transfer --min-confidence 0.9   # carry renames/comments over (never overwrites)
@@ -209,12 +213,12 @@ PYTHONPATH=. python -m rdis.mcp_server
 Register in an MCP client with command `python`, args `["-m","rdis.mcp_server"]`, `cwd` = this repo
 (use the venv's python).
 
-49 tools, each with a typed input schema (`additionalProperties: false`) and a `readOnlyHint` annotation:
+50 tools, each with a typed input schema (`additionalProperties: false`) and a `readOnlyHint` annotation:
 
 | Group | Tools |
 |---|---|
-| Read: program | `info`, `list_functions`, `search`, `lookup`, `strings`, `iocs`, `behavior`, `go_info`, `imports`, `classes`, `jump_tables`, `jni_natives`, `unresolved`, `triage`, `capabilities`, `go_info` |
-| Read: code | `disassemble`, `decompile`, `cfg`, `basic_blocks`, `stack_frame`, `hexdump`, `read_bytes`, `find_bytes`, `find_insns` |
+| Read: program | `info`, `list_functions`, `search`, `lookup`, `strings`, `iocs`, `behavior`, `go_info`, `imports`, `classes`, `jump_tables`, `jni_natives`, `unresolved`, `triage`, `capabilities` |
+| Read: code | `disassemble`, `decompile`, `verify_function`, `cfg`, `basic_blocks`, `stack_frame`, `hexdump`, `read_bytes`, `find_bytes`, `find_insns` |
 | Read: relationships | `xrefs`, `callers`, `callees`, `callgraph`, `diff`, `signatures`, `sig_db_load`, `sig_db_match`, `xrefs_from`, `exports`, `globals` |
 | Run | `emulate` (P-code interpreter; never executes host code, step budget capped) |
 | Write (persist to `<binary>.rdb`) | `rename`, `rename_many`, `comment`, `define_function`, `undefine_function`, `set_type`, `bookmarks`, `sig_db_build`, `set_prototype`, `set_variable`, `declare_struct`, `patch_bytes` |

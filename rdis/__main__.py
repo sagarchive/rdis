@@ -279,6 +279,8 @@ def main(argv=None):
     p.add_argument("binary", nargs="?", help="binary file to analyze (optional for --sig-build-db)")
     p.add_argument("-f", "--func", help="function name, sub_xxx, or 0xADDR")
     p.add_argument("-d", "--decompile", action="store_true", help="emit C pseudo-code")
+    p.add_argument("--egraph", action="store_true",
+                   help="with -d/--decompile: simplify IR expressions with egglog (selects the IR engine; requires pypcode and egglog)")
     p.add_argument("--cfg", action="store_true", help="emit control-flow graph for one function (Graphviz DOT)")
     p.add_argument("--callgraph", action="store_true", help="emit bounded interprocedural caller/callee graph (Graphviz DOT)")
     p.add_argument("--callgraph-direction", choices=("both", "callers", "callees"), default="both",
@@ -312,6 +314,10 @@ def main(argv=None):
     p.add_argument("--emulate", metavar="ARGS", help="run -f/--func in the P-code emulator with comma-separated "
                    "integer arguments (e.g. 7,0x10); stops with an error on anything it cannot model")
     p.add_argument("--max-steps", type=int, default=1_000_000, help="instruction budget for --emulate")
+    p.add_argument("--verify", action="store_true",
+                   help="prove equivalence of -f/--func P-code semantics vs. lifted IR with Z3 (loop-free arm64/x86-64)")
+    p.add_argument("--verify-timeout", type=int, default=2000, metavar="MS",
+                   help="Z3 solver timeout in milliseconds for --verify (default: 2000)")
     p.add_argument("--patch", action="append", metavar="ADDR=HEX", help="change bytes in a copy of the binary: ADDR=HEX, "
                    "or ADDR=nop:SIZE; repeatable, together with patches saved for this binary; needs --patch-out")
     p.add_argument("--patch-out", metavar="FILE", help="new file for the patched copy (never overwrites)")
@@ -329,6 +335,10 @@ def main(argv=None):
         p.error("--transfer requires --diff")
     if a.callgraph and not a.func:
         p.error("--callgraph requires -f/--func")
+    if a.verify and not a.func:
+        p.error("--verify requires -f/--func")
+    if a.egraph and not a.decompile:
+        p.error("--egraph requires -d/--decompile")
     if a.callgraph and (a.cfg or a.decompile):
         p.error("--callgraph cannot be combined with --cfg or --decompile")
     if not a.callgraph and (a.callgraph_direction != "both" or a.callgraph_depth != 1):
@@ -484,8 +494,37 @@ def main(argv=None):
         print(json.dumps({"function": hex(func.addr), "value": res.value, "hex": hex(res.value), "steps": res.steps})
               if a.json else f"{res.value} ({hex(res.value)}) after {res.steps} instructions")
         return
+    if a.verify:
+        from .verify import verify_function
+        res = verify_function(prog, func, timeout_ms=a.verify_timeout)
+        if a.json:
+            print(json.dumps(res, sort_keys=True))
+        else:
+            print(f"{res['status'].upper()} {res['function']} ({res['arch']}, engine={res['engine']}, {res['solver_ms']} ms): {res['reason']}")
+            if res["covers_default_output"]:
+                print("  scope:     verifies the IR engine (default decompiler for this CPU)")
+            else:
+                print(f"  scope:     verifies the IR engine (RDIS_IR=1), NOT the default {res['arch']} decompiler output")
+            cex = res.get("counterexample")
+            if cex:
+                print(f"  counterexample: {json.dumps(cex, sort_keys=True)}")
+            cov = res.get("coverage") or {}
+            if cov.get("modeled"):
+                print(f"  modeled:   {'; '.join(cov['modeled'])}")
+            if cov.get("unmodeled"):
+                print(f"  unmodeled: {'; '.join(cov['unmodeled'])}")
+        return
     if a.decompile:
-        print(Decompiler(prog, func).c())
+        if a.egraph:
+            from . import egraph, ir
+            ok, why = egraph.available()
+            if not ok:
+                sys.exit(f"rdis: --egraph unavailable: {why}")
+            if not ir.IRLifter.supports(prog.arch):
+                sys.exit(f"rdis: --egraph requires the IR engine (install pypcode: pip install 'rdis[ir]')")
+            print(Decompiler(prog, func, engine="ir", use_egraph=True).c())
+        else:
+            print(Decompiler(prog, func).c())
     elif a.callgraph:
         if getattr(prog, "wasm", False):
             message = "WebAssembly call-graph edges are not yet reconstructed from validated module call indices"

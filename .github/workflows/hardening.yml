@@ -276,6 +276,12 @@ jobs:
       - name: Run Mach-O unit suites
         run: python -m unittest -v tests.test_function_boundaries tests.test_edits tests.test_structuring tests.test_behavior tests.test_bundle_pkg tests.test_gobin tests.test_interproc_returns tests.test_iocs tests.test_new_mcp_tools tests.test_return_inference tests.test_sig_db_tools tests.test_string_refs
 
+      # Installed after the baseline capture/corpus steps so optional extras do not alter recorded packages.
+      - name: Run Z3 translation validation and e-graph rule tests (optional extras)
+        run: |
+          python -m pip install "pypcode==4.0.1" "z3-solver==5.5.0.0" "egglog==14.0.0"
+          python -m unittest -v tests.test_verify tests.test_egraph_rules tests.test_ir_regressions
+
       - name: Collect macOS baseline and concurrency artifacts
         if: always()
         run: |
