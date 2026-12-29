@@ -50,7 +50,7 @@ test("tampering with an event, a link or a missing entry is caught by both verif
     e.db.close();
     const raw = new DatabaseSync(file);
     if (attack === "edit") { raw.exec("DROP TRIGGER no_update_events"); raw.exec("UPDATE events SET actor = 'user' WHERE id = 3"); }
-    if (attack === "relink") { raw.exec("DROP TRIGGER no_update_chain"); raw.exec("UPDATE event_chain SET prev_hash = 'f' || substr(prev_hash, 2) WHERE event_id = 4"); }
+    if (attack === "relink") { raw.exec("DROP TRIGGER no_update_chain"); raw.exec("UPDATE event_chain SET prev_hash = CASE substr(prev_hash, 1, 1) WHEN 'f' THEN '0' ELSE 'f' END || substr(prev_hash, 2) WHERE event_id = 4"); }
     if (attack === "gap") { raw.exec("DROP TRIGGER no_delete_chain"); raw.exec("DELETE FROM event_chain WHERE event_id = 5"); }
     const inServer = verifyChain(raw);
     raw.close();

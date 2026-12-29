@@ -12,8 +12,17 @@ export function triggerPrompt(projectKey, serverName = "cline-mcp") {
     `If worker_claim returns no task, stop and say so.`;
 }
 
-export function dispatchToCline(projectKey, { runner = execFile, platform = process.platform, env = process.env } = {}) {
-  if (env.CLINE_MCP_TRIGGER === "off") return Promise.resolve({ sent: false, reason: "trigger disabled (CLINE_MCP_TRIGGER=off)" });
+// The vscode:// link names no workspace, so the OS hands it to whichever editor window is active.
+// Bringing this project's own window to the front first makes that window's Cline take the task.
+export function focusProject(projectKey, { platform = process.platform, env = process.env, runner = execFile } = {}) {
+  if (platform !== "darwin" || env.CLINE_MCP_FOCUS === "off") return Promise.resolve();
+  const app = env.CLINE_MCP_EDITOR_APP || "Visual Studio Code";
+  return new Promise((resolve) => runner("open", ["-a", app, projectKey], { timeout: 10000 }, () => setTimeout(resolve, 1500)));
+}
+
+export async function dispatchToCline(projectKey, { runner = execFile, platform = process.platform, env = process.env, focus } = {}) {
+  if (env.CLINE_MCP_TRIGGER === "off") return { sent: false, reason: "trigger disabled (CLINE_MCP_TRIGGER=off)" };
+  await (focus ?? (runner === execFile ? focusProject : () => {}))(projectKey, { platform, env });
   const uri = `vscode://saoudrizwan.claude-dev/task?prompt=${encodeURIComponent(triggerPrompt(projectKey))}`;
   const [cmd, args] = triggerCommand(uri, platform);
   return new Promise((resolve) => {

@@ -129,3 +129,17 @@ test("database triggers make the audit trail append-only and forbid deleting tas
   assert.throws(() => e.db.exec(`UPDATE tasks SET state = 'approved' WHERE id = ${t.id}`), /invariant: .*required/);
   assert.throws(() => e.db.exec(`UPDATE tasks SET state = 'claimed' WHERE id = ${t.id}`), /lease token/);
 });
+
+test("dispatch brings the project window forward before the task link (macOS only, switchable)", async () => {
+  const { focusProject } = await import("../src/dispatch.mjs");
+  const calls = [];
+  const runner = (cmd, args, o, cb) => { calls.push([cmd, ...args]); cb(null); };
+  await focusProject("/p/x", { platform: "darwin", env: {}, runner });
+  assert.deepEqual(calls, [["open", "-a", "Visual Studio Code", "/p/x"]]);
+  await focusProject("/p/x", { platform: "linux", env: {}, runner });
+  await focusProject("/p/x", { platform: "darwin", env: { CLINE_MCP_FOCUS: "off" }, runner });
+  assert.equal(calls.length, 1, "no focus on other platforms or when switched off");
+  const order = [];
+  await dispatchToCline("/p/x", { runner: (c, a, o, cb) => { order.push("uri"); cb(null); }, platform: "darwin", env: {}, focus: async () => { order.push("focus"); } });
+  assert.deepEqual(order, ["focus", "uri"]);
+});

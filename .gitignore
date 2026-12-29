@@ -18,5 +18,4 @@ __pycache__/
 *.swp
 
 # local tooling, not part of rdis
-tools/cline-mcp/
 .worktrees/
