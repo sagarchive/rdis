@@ -81,6 +81,14 @@ def t_decompile(path, func, arch=None, **k):
     f = p.function_at(p.resolve(func)) or p.functions[p.resolve(func)]
     return {"c": Decompiler(p, f).c()}
 
+def t_verify_function(path, func, arch=None, timeout_ms=2000, **k):
+    if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or not 1 <= timeout_ms <= 60000:
+        raise ValueError("timeout_ms must be an integer between 1 and 60000")
+    from .verify import verify_function
+    p = _prog(path, arch, **k)
+    f = p.function_at(p.resolve(func)) or p.functions[p.resolve(func)]
+    return verify_function(p, f, timeout_ms=timeout_ms)
+
 def t_cfg(path, func, arch=None, **k):
     p = _prog(path, arch, **k)
     f = p.function_at(p.resolve(func)) or p.functions[p.resolve(func)]
@@ -671,6 +679,9 @@ TOOLS = {
               {"path": "string", "arch": "string?", "limit": "integer?"}),
     "behavior": (t_behavior, "Capability summary (spawns processes, makes HTTP requests, requests admin rights, embeds a VPN stack, ...) with the evidence behind each line.",
                  {"path": "string", "arch": "string?"}),
+    "verify_function": (t_verify_function,
+                        "Experimental: prove equivalence between raw P-code and the IR engine (rdis/ir.py) using Z3 for loop-free arm64/x86-64 functions without calls or floats. Checks the IR engine, NOT the default decompile output on arm64/x86-64 (see covers_default_output in result).",
+                        {"path": "string", "func": "string", "arch": "string?", "timeout_ms": "integer?"}),
 }
 
 

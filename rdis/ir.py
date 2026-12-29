@@ -29,6 +29,7 @@ _BINOP = {"INT_ADD": "+", "INT_SUB": "-", "INT_MULT": "*", "INT_DIV": "/", "INT_
           "FLOAT_ADD": "+", "FLOAT_SUB": "-", "FLOAT_MULT": "*", "FLOAT_DIV": "/",
           "FLOAT_EQUAL": "==", "FLOAT_NOTEQUAL": "!=", "FLOAT_LESS": "<", "FLOAT_LESSEQUAL": "<="}
 _UNSIGNED = {"INT_DIV", "INT_REM", "INT_RIGHT", "INT_LESS", "INT_LESSEQUAL"}
+_SIGNED = {"INT_SDIV", "INT_SREM", "INT_SRIGHT", "INT_SLESS", "INT_SLESSEQUAL"}
 _CMP = {"==", "!=", "<", "<=", ">", ">="}
 _NEG = {"==": "!=", "!=": "==", "<": ">=", ">=": "<", "<=": ">", ">": "<="}
 _PREC = {"*": 10, "/": 10, "%": 10, "+": 9, "-": 9, "<<": 8, ">>": 8, "<": 7, "<=": 7, ">": 7,
@@ -41,7 +42,29 @@ _UINT = {1: "uint8_t", 2: "uint16_t", 4: "uint32_t", 8: "uint64_t", 16: "unsigne
 _MACHINE = {"sp", "pc", "ra", "gp", "zero", "lr", "rsp", "rip", "esp", "eip", "x30", "isamodeswitch",
             "tmode", "isetstate", "contextreg", "xzr", "wzr"}
 _CALLEE_SAVED = {"s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "fp",
-                 "ra", "gp", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "lr"}
+                 "ra", "gp", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "lr",
+                 "rbp", "rbx", "r12", "r13", "r14", "r15",
+                 "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30"}
+_CALLEE_SAVED_BY_ARCH = {"x86_64": {"rbp", "rbx", "r12", "r13", "r14", "r15"},   # r8-r11 are not saved here
+                         "arm64": {f"x{n}" for n in range(19, 31)}}
+# 32-bit views of 64-bit GPRs -> the 64-bit register (writes zero-extend via trailing INT_ZEXT).
+_SUBREG_X86_64 = {
+    "eax": "rax", "ebx": "rbx", "ecx": "rcx", "edx": "rdx",
+    "esi": "rsi", "edi": "rdi", "ebp": "rbp", "esp": "rsp",
+    **{f"r{n}d": f"r{n}" for n in range(8, 16)},
+}
+# Low 8/16-bit views on x86-64 preserve the upper bytes on write (handled in _write).
+# High-byte views (ah/bh/ch/dh) are at offset +1 and are intentionally left separate.
+_LOW_SUBREG_X86_64 = {
+    "al": "rax", "bl": "rbx", "cl": "rcx", "dl": "rdx",
+    "sil": "rsi", "dil": "rdi", "bpl": "rbp", "spl": "rsp",
+    "ax": "rax", "bx": "rbx", "cx": "rcx", "dx": "rdx",
+    "si": "rsi", "di": "rdi", "bp": "rbp",
+    **{f"r{n}b": f"r{n}" for n in range(8, 16)},
+    **{f"r{n}w": f"r{n}" for n in range(8, 16)},
+}
+_SUBREG_ARM64 = {**{f"w{n}": f"x{n}" for n in range(31)}, "wsp": "sp", "wzr": "xzr"}
+_SUBREG = {"x86_64": {**_SUBREG_X86_64, **_LOW_SUBREG_X86_64}, "arm64": _SUBREG_ARM64}
 _CALLER_SAVED = re.compile(r"(a|t|v|ft|fa)\d+|at|hi|lo|r[0-3]|r12")
 
 
@@ -156,11 +179,18 @@ def mk(op, a, b, size):
         return mk(op, b, a, size)                    # constants on the right
     if a == b and op in ("INT_XOR", "INT_SUB"):
         return ("c", 0, size)
+    if a == b and op in ("INT_AND", "INT_OR"):
+        return a
     if a == b and op in ("INT_EQUAL",):
         return ("c", 1, 1)
-    if op in _UNSIGNED and op not in ("INT_RIGHT",) or (op == "INT_RIGHT" and _size(a) < 8):
+    if op in _UNSIGNED:
         a = ("c", a[1], a[2], "u") if a[0] == "c" else mkcast(_UINT.get(_size(a), "uint64_t"), a, _size(a))
         b = ("c", b[1], b[2], "u") if b[0] == "c" else mkcast(_UINT.get(_size(b), "uint64_t"), b, _size(b))
+    elif op in _SIGNED:
+        if a[0] not in ("c", "v") and not (a[0] == "cast" and a[1].startswith("int")):
+            a = ("cast", _SINT.get(_size(a), "int64_t"), a, _size(a))
+        if op != "INT_SRIGHT" and b[0] not in ("c", "v") and not (b[0] == "cast" and b[1].startswith("int")):
+            b = ("cast", _SINT.get(_size(b), "int64_t"), b, _size(b))
     if op in ("BOOL_AND", "BOOL_OR") and a[0] == "c":
         return b if (a[1] != 0) == (op == "BOOL_AND") else a
     return ("op", c, a, b, 1 if c in _CMP or c in ("&&", "||") else size)
@@ -273,10 +303,15 @@ def _global_pointer(prog):
 class IRLifter:
     TEMP = "u"   # temp-variable prefix (MIPS/RISC-V own the t0..t9 register names)
 
-    def __init__(self, prog):
+    def __init__(self, prog, use_egraph=False):
         self.prog, self.arch = prog, prog.arch
+        self.use_egraph = bool(use_egraph)
         sp = getattr(self.arch, "lang", None) and self.arch.sp      # only SleighArch carries `lang`
         self._sp_alias = sp.lower() if sp and sp.lower() != "sp" else None
+        if self._sp_alias is None and self.arch.name == "x86_64":
+            self._sp_alias = "rsp"
+        # x86-64 / arm64 name the same GPR at several widths (eax/rax, w0/x0): one canonical variable
+        self._subreg = _SUBREG.get(self.arch.name)
         self.front = ir_front.frontend(self.arch)
         self.w = self.arch.bits // 8
         self._pcode = {}            # (addr, thumb) -> (ops, covered)
@@ -289,6 +324,7 @@ class IRLifter:
         self._collect, self.params, self.func, self._sp, self._saves = None, [], None, {}, set()
         self._cur, self._cur_sp, self._slots, self._out, self._env_end = None, 0, {}, [], {}
         self._gp_now, self._consts, self._defs = None, {}, None
+        self._ev, self._intr = None, {}   # optional event trace + intrinsic operands (rdis/verify.py)
         self.gp = _global_pointer(prog) if self.front else None
         self.structs = getattr(prog, "_ir_structs", None)
         if self.structs is None:
@@ -297,6 +333,26 @@ class IRLifter:
     @staticmethod
     def supports(arch):
         return ir_front.frontend(arch) is not None
+
+    def _rec(self, *event):
+        """Append a structured side-effect event when a trace is attached (`_ev` is a list). Used by
+        rdis/verify.py to replay exactly the statements the lifter emits; a no-op otherwise."""
+        if self._ev is not None:
+            self._ev.append(event)
+
+    def _simplify_expr(self, e):
+        """Opt-in sound e-graph simplification pass (rdis/egraph.py) on expression roots."""
+        if not self.use_egraph or not isinstance(e, tuple):
+            return e
+        from . import egraph
+        vtypes = {}
+        for name, ctype in self._ptrvars.items():
+            bits, signed = egraph._parse_ctype(ctype)
+            if bits is not None:
+                vtypes[name] = (bits, signed)
+        for name, sz in self._locals.items():
+            vtypes.setdefault(name, (8 * sz, True))
+        return egraph.simplify_ir(e, vtypes)
 
     def canonical_ir(self, func=None):
         """Return validated, provenance-preserving IR for a function without changing C output.
@@ -324,16 +380,19 @@ class IRLifter:
 
     def _canon(self, r):
         r = r.lower().lstrip("$")
+        if self._subreg is not None:
+            r = self._subreg.get(r, r)
         return "sp" if r == self._sp_alias else r      # SLEIGH CPUs name the stack pointer r1, a7, R10...
 
     def _rw(self, i):
         rd, wr = set(), set()
         for op, out, ins in self.ops(i)[0]:
-            for v in ins:
-                if v[0] == "reg":
-                    r = self._canon(v[1])
-                    if r not in wr:
-                        rd.add(r)
+            if not (op in ("INT_XOR", "INT_SUB") and len(ins) == 2 and ins[0] == ins[1]):
+                for v in ins:
+                    if v[0] == "reg":
+                        r = self._canon(v[1])
+                        if r not in wr:
+                            rd.add(r)
             if out is not None and out[0] == "reg":
                 wr.add(self._canon(out[1]))
         return rd - _MACHINE, wr - _MACHINE
@@ -352,6 +411,7 @@ class IRLifter:
     # -- liveness (delay-slot aware, op-level) -----------------------------
     def liveness(self, func, returns):
         from .decompile import _UNTRACKED
+        _UNTRACKED = _UNTRACKED - {"rbp", "x29"}     # may be ordinary registers; see _sp_deltas
         arch, B = self.arch, func.blocks
         allargs = {self._canon(r) for r in arch.args} | {self._canon(r) for r in arch.fargs}
         rets = {self._canon(arch.ret)} | ({self._canon(arch.fret)} if arch.fret else set())
@@ -456,7 +516,8 @@ class IRLifter:
             if self._canon(r) in live:
                 argc = k + 1
         self.params = [self._canon(r) for r in self.arch.args[:argc]]
-        self._entry_vals = set(self.entry_names.get(func.addr, {}).values()) | {"ra"}
+        self._entry_vals = (set(self.entry_names.get(func.addr, {}).values())
+                            | {"ra"})
         # pass 1: lift every block silently to collect field accesses and callee links
         self._collect = {"acc": [], "links": [], "types": []}
         self._defs = {}
@@ -508,18 +569,22 @@ class IRLifter:
     def _sp_deltas(self, func):
         """Stack-pointer offset from its entry value at each block start (forward propagation)."""
         out, work = {func.addr: 0}, [func.addr]
+        fp_name = {"x86_64": "rbp", "arm64": "x29"}.get(self.arch.name)
+        self._fp_deltas = fps = {func.addr: None}    # frame pointer: offset from entry sp, None = not one
         while work:
             a = work.pop()
             b = func.blocks.get(a)
             if b is None:
                 continue
             sp = ("sp", out[a])
+            fp = ("sp", fps[a]) if fps.get(a) is not None else None
             env = {}
             for i in self._insns(b):
                 for op, o, ins in self.ops(i)[0]:
                     if o is None:
                         continue
-                    vals = [env.get(v, sp if v[0] == "reg" and self._canon(v[1]) == "sp" else v) for v in ins]
+                    vals = [env.get(v, sp if v[0] == "reg" and self._canon(v[1]) == "sp" else
+                                    fp if fp and v == ("reg", fp_name, self.w) else v) for v in ins]
                     if op == "COPY":
                         val = vals[0]
                     elif op in ("INT_ADD", "INT_SUB", "INT_AND") and vals[0][0] == "sp" and vals[1][0] == "const":
@@ -529,11 +594,18 @@ class IRLifter:
                     if o[0] == "reg" and self._canon(o[1]) == "sp":
                         if val is not None and val[0] == "sp":
                             sp = val
+                    elif o[0] == "reg" and self._canon(o[1]) == fp_name:
+                        fp = val if val is not None and val[0] == "sp" else None
+                        env.pop(o, None)
                     elif val is not None:
                         env[o] = val
+            f = fp[1] if fp else None
             for s in b.succs:
                 if s not in out:
-                    out[s] = sp[1]
+                    out[s], fps[s] = sp[1], f
+                    work.append(s)
+                elif fps.get(s) is not None and fps[s] != f:   # paths disagree: an ordinary register here
+                    fps[s] = None
                     work.append(s)
         return out
 
@@ -600,6 +672,8 @@ class IRLifter:
             return ("c", self.func.addr, self.w)   # o32/n64 PIC: $t9 holds the callee's own address
         if r == "sp":
             return ("sp", self._cur_sp)
+        if r in ("rbp", "x29") and self._fp_deltas.get(self._cur) is not None:
+            return ("sp", self._fp_deltas[self._cur])
         pinned = getattr(self.arch, "tracked", None)    # the spec pins some registers for the decompiler
         if pinned and r in pinned:
             return ("c", pinned[r], size)
@@ -611,7 +685,10 @@ class IRLifter:
         if kind == "const":
             return ("c", _mask(v[1], v[2]) if isinstance(v[1], int) else 0, v[2])
         if kind == "tmp":
-            return tmp.get(v[1], ("c", 0, v[2]))
+            e = tmp.get(v[1], ("c", 0, v[2]))
+            if _size(e) > v[2] and e[0] != "sp":
+                e = mkcast(_SINT.get(v[2], "int64_t"), e, v[2])
+            return e
         if kind == "ram":
             return ("ld", ("c", v[1], self.w), v[2])
         r = self._canon(v[1])
@@ -626,22 +703,36 @@ class IRLifter:
         if v[0] == "tmp":
             tmp[v[1]] = val
         elif v[0] == "reg":
+            raw = v[1].lower().lstrip("$")
             r = self._canon(v[1])
             if r == "sp" and val[0] == "sp":
                 self._cur_sp = val[1]
             elif r != "zero":
+                if self.arch.name == "x86_64" and raw in _LOW_SUBREG_X86_64 and v[2] in (1, 2):
+                    old = env.get(r)
+                    if old is None:
+                        old = self._leaf(r, self.w)
+                    lo = mkcast(_UINT[v[2]], val, v[2]) if not _is_cmp(val) else val
+                    lo_w = mkcast(_UINT[self.w], lo, self.w)
+                    if old[0] == "c" and old[1] == 0:
+                        val = lo_w
+                    else:
+                        hi_mask = _mask(~((1 << (8 * v[2])) - 1), self.w)
+                        val = mk("INT_OR", mk("INT_AND", old, ("c", hi_mask, self.w), self.w), lo_w, self.w)
                 env[r] = val
                 if r == "gp" and val[0] == "c":
                     self._gp_now = val[1]
         elif v[0] == "ram":
             self._store(("c", v[1], self.w), val, v[2])
 
-    def _flush_loads(self, env, tmp):
-        """Before a store or call: pin pending values that read memory into temps (ordering)."""
+    def _flush_loads(self, env, tmp, slot=None):
+        """Before a store or call: pin pending values that read memory (or the stack variable `slot`,
+        about to be overwritten) into temps (ordering)."""
         for d in (env, tmp):
             for k, e in list(d.items()):
-                if _has_load(e) and e[0] != "v":
+                if (_has_load(e) and e[0] != "v") or (slot and _refs(e, slot)):
                     n = self._new_temp(_size(e))
+                    self._rec("assign", n, e)
                     self._out.append(f"{n} = {self.render(e)};")
                     d[k] = ("v", n, _size(e))
 
@@ -649,13 +740,17 @@ class IRLifter:
         if addr[0] == "sp" and val[0] == "c" and val[1] in (self.gp, self._gp_now):
             return                                   # MIPS .cprestore of gp
         if addr[0] == "sp":
-            if val[0] == "v" and val[1] in _CALLEE_SAVED and val[1] in self._entry_vals:   # spill
+            if val[0] == "v" and val[1] in self._entry_vals \
+                    and val[1] in _CALLEE_SAVED_BY_ARCH.get(self.arch.name, _CALLEE_SAVED):   # spill
                 self._saves.add(addr[1])     # prologue spill of a callee-saved register: noise
                 self._slots[addr[1]] = val
                 return
             self._slots[addr[1]] = val
         self._note_access(addr, size, type_hint)
-        self._out.append(f"{self._lvalue(addr, size)} = {self.render(val)};")
+        val = self._simplify_expr(val)
+        lv = self._lvalue(addr, size)
+        self._rec("store", lv, addr, val, size)
+        self._out.append(f"{lv} = {self.render(val)};")
 
     def _note_access(self, addr, size, type_hint=None):
         if self._collect is None:
@@ -734,32 +829,33 @@ class IRLifter:
         self._env_end = env
         self._last_regs = {k: self.render(v) for k, v in env.items()}
         if state["tail"] is None and state["ret"] is None:
-            done = self._materialize(b, env)
-            for k in ("cond", "ijmp"):
-                if state[k] is not None and done:
-                    state[k] = _replace(state[k], done)
+            self._materialize(b, env, state)
         state["env"] = env
         self._bstate[b.addr] = state
         return out
 
     def _lift_insn(self, i, env, tmp, state):
         ops = self.ops(i)[0]
-        if any(op in ("CBRANCH", "BRANCH") and ins and ins[0][0] == "const" for op, _, ins in ops):
+        nxt = i.address + i.size
+        if any(op in ("CBRANCH", "BRANCH") and ins and (ins[0][0] == "const" or (ins[0][0] == "ram" and ins[0][1] == nxt))
+               for op, _, ins in ops):
             return self._lift_forked(i, ops, env, tmp, state)
         for op, o, ins in ops:
             self._op(i, op, o, ins, env, tmp, state)
 
     def _lift_forked(self, i, ops, env, tmp, state):
         """P-code that branches inside one instruction (MIPS movn/movz/teq, RISC-V div/rem guards,
-        ARM conditional execution): run every path, then merge — registers become `c ? a : b`,
+        ARM conditional execution, x86 cmov): run every path, then merge — registers become `c ? a : b`,
         side effects run under `if (c)`. Path count is bounded (budget)."""
-        TRUE, base_out, paths, emitted = ("c", 1, 1), self._out, [], []
+        TRUE, base_out, paths, emitted, nxt = ("c", 1, 1), self._out, [], [], i.address + i.size
+        outer_ev, self._ev = self._ev, ([] if self._ev is not None else None)
 
         def run(k, cond, env2, tmp2, out2, budget):
             while k < len(ops):
                 op, o, ins = ops[k]
-                if op in ("CBRANCH", "BRANCH") and ins and ins[0][0] == "const":
-                    rel = _signed(ins[0][1], ins[0][2] or 8)
+                in_insn = ins and (ins[0][0] == "const" or (ins[0][0] == "ram" and ins[0][1] == nxt))
+                if op in ("CBRANCH", "BRANCH") and in_insn:
+                    rel = (len(ops) - k) if ins[0][0] == "ram" else _signed(ins[0][1], ins[0][2] or 8)
                     if op == "BRANCH" or rel <= 0:
                         k = k + rel if rel > 0 else len(ops)     # never loop inside an instruction
                         continue
@@ -780,6 +876,9 @@ class IRLifter:
 
         run(0, TRUE, dict(env), dict(tmp), [], 4)
         self._out = base_out
+        inner_ev, self._ev = self._ev, outer_ev
+        if inner_ev:                                   # side effects under a condition: not replayed
+            self._rec("unsupported", "side effect inside a multi-path instruction")
         for cond, lines in emitted:
             if not lines:
                 continue
@@ -819,8 +918,11 @@ class IRLifter:
             self._write(o, val, env, tmp)
         elif op == "STORE":
             addr = self._read(ins[0], env, tmp)
+            slot = self._local(addr[1], ins[1][2]) if addr[0] == "sp" else None
+            self._flush_loads(env, tmp, slot)
             val = self._read(ins[1], env, tmp)
-            self._flush_loads(env, tmp)
+            if slot:
+                self._slots = {k: v for k, v in self._slots.items() if not _refs(v, slot)}
             self._store(addr, val, ins[1][2], self._expr_types.get(val))
         elif op in _BINOP:
             a, b2 = self._read(ins[0], env, tmp), self._read(ins[1], env, tmp)
@@ -843,6 +945,14 @@ class IRLifter:
             elif _is_cmp(a) or a[0] == "sp":
                 val = a
             else:
+                src_sz = _size(a)
+                if op == "INT_ZEXT" and src_sz < o[2] and src_sz in _UINT:
+                    # C sign-extends signed types before converting to a wider unsigned type;
+                    # narrow to the unsigned source width first so widening zero-extends.
+                    a = mkcast(_UINT[src_sz], a, src_sz)
+                elif op == "INT_SEXT" and src_sz < o[2] and src_sz in _SINT:
+                    if not (a[0] == "cast" and a[1] == _SINT[src_sz]):
+                        a = ("cast", _SINT[src_sz], a, src_sz)
                 val = mkcast((_SINT if op == "INT_SEXT" else _UINT).get(o[2], "int64_t"), a, o[2])
             self._write(o, val, env, tmp)
         elif op == "SUBPIECE":
@@ -871,16 +981,26 @@ class IRLifter:
         elif op in ("INT_CARRY", "INT_SCARRY", "INT_SBORROW", "POPCOUNT", "LZCOUNT", "FLOAT_NAN",
                     "FLOAT_ABS", "FLOAT_SQRT", "INT2FLOAT", "FLOAT2FLOAT", "TRUNC", "FLOAT_CEIL",
                     "FLOAT_FLOOR", "FLOAT_ROUND"):
-            args = ", ".join(self.render(self._read(v, env, tmp)) for v in ins)
+            argv = [self._read(v, env, tmp) for v in ins]
+            args = ", ".join(self.render(a) for a in argv)
             fn = {"INT2FLOAT": "(double)", "FLOAT2FLOAT": "(double)", "TRUNC": f"({_SINT.get(o[2], 'int64_t')})"}.get(op)
-            text = f"{fn}({args})" if fn else f"__{op.lower()}({args})"
+            if fn:
+                text = f"{fn}({args})"
+            elif op in ("INT_CARRY", "INT_SCARRY", "INT_SBORROW", "POPCOUNT", "LZCOUNT"):
+                iw = 8 * ins[0][2] if ins and ins[0][2] in (1, 2, 4, 8) else 8 * self.w
+                text = f"__{op.lower()}{iw}({args})"
+            else:
+                text = f"__{op.lower()}({args})"
+            self._intr[("call", text, o[2])] = (op, argv)
             self._write(o, ("call", text, o[2]), env, tmp)
         elif op == "CALLOTHER" and ins and ins[0][1] in ("ecall", "syscall", "svc", "swi"):
+            self._rec("unsupported", "system call")
             self._syscall(env, tmp)
         elif op == "CALLOTHER":
             name = str(ins[0][1]) if ins and ins[0][0] == "const" else "intrinsic"
             if name in ("setISAMode", "intrinsic") and o is None:
                 return
+            self._rec("unsupported", f"intrinsic {name}")
             args = ", ".join(self.render(self._read(v, env, tmp)) for v in ins[1:])
             if o is not None:
                 self._write(o, ("call", f"__{name}({args})", o[2]), env, tmp)
@@ -890,6 +1010,7 @@ class IRLifter:
             self._call(i, ins[0], env, tmp, op == "CALLIND")
         elif op == "CBRANCH":
             if ins[0][0] == "const":           # P-code-internal branch (skips within an insn)
+                self._rec("unsupported", "P-code-internal branch emitted as asm")
                 self._out.append(f'__asm("{i.mnemonic} {i.op_str}");')
                 return
             state["cond"] = self._read(ins[1], env, tmp)
@@ -899,10 +1020,12 @@ class IRLifter:
                     and t not in self.func.blocks:
                 state["tail"] = self._call(i, ("ram", t, self.w), env, tmp, False, tail=True)
         elif op == "BRANCHIND":
+            self._rec("unsupported", "indirect jump")
             state["ijmp"] = self._read(ins[0], env, tmp)
         elif op == "RETURN":
             state["ret"] = True
         elif op == "ASM":
+            self._rec("unsupported", "unlifted instruction (asm)")
             self._out.append(f'__asm("{ins[0]}");')
             for r in self._rw(i)[1]:
                 env[r] = ("call", f'__asm_{r}', self.w)
@@ -911,6 +1034,7 @@ class IRLifter:
     _SYSNR = {"riscv": "a7", "mips": "v0", "arm64": "x8", "arm": "r7", "x86_64": "rax"}
 
     def _syscall(self, env, tmp):
+        self._rec("unsupported", "system call")
         self._flush_loads(env, tmp)
         nr = self._SYSNR.get(next((k for k in self._SYSNR if self.arch.name.startswith(k)), ""), "")
         args = [self._read(("reg", nr, self.w), env, tmp)] if nr else []
@@ -921,6 +1045,7 @@ class IRLifter:
         env[ret] = ("v", n, self.w)
 
     def _call(self, i, tv, env, tmp, indirect, tail=False):
+        self._rec("unsupported", "indirect call" if indirect else "call")
         self._flush_loads(env, tmp)
         if indirect:
             tgt = _unmode(self._read(tv, env, tmp))
@@ -951,9 +1076,9 @@ class IRLifter:
         env[self._canon(self.arch.ret)] = ("v", n, self.w)
         return text
 
-    def _materialize(self, b, env):
+    def _materialize(self, b, env, state=None):
         """Assign live-out registers changed by this block, ordered so no assignment overwrites a
-        variable another pending assignment still reads (parallel-copy sequentialization)."""
+        variable another pending assignment or the block terminator still reads."""
         if self.live_out is None or self.def_names is None:
             return {}
         done = {}
@@ -969,13 +1094,19 @@ class IRLifter:
             pend[dst] = e
         if any(e[0] == "sp" for e in pend.values()):
             pend = {k: v for k, v in pend.items() if v[0] != "sp"}
+        sentinel = ("__mat_sentinel__",)
         while pend:
             ready = [d for d in pend if not any(_refs(e, d) for k, e in pend.items() if k != d)]
             if not ready:                       # a cycle: break it through a temp
                 d = next(iter(pend))
                 n = self._new_temp(self.w)
+                self._rec("assign", n, ("v", d, self.w))
                 self._out.append(f"{n} = {d};")
                 pend = {k: _subst(e, d, ("v", n, self.w)) for k, e in pend.items()}
+                if state is not None:
+                    for tk in ("cond", "ijmp"):
+                        if state[tk] is not None:
+                            state[tk] = _subst(state[tk], d, ("v", n, self.w))
                 continue
             for d in ready:
                 e = pend.pop(d)
@@ -983,10 +1114,35 @@ class IRLifter:
                     self._defs.setdefault(d, []).append(e)
                 if d in self._consts:
                     continue                        # constant web: every use reads the constant
-                self._out.append(f"{d} = {self.render(e)};")
+                # Preserve the pre-assignment value of `d` if the block's branch/indirect-jump
+                # expression still reads `d` directly (outside exact occurrences of `e`).
+                if state is not None:
+                    need_save = False
+                    for tk in ("cond", "ijmp"):
+                        te = state[tk]
+                        if te is None or not _refs(te, d):
+                            continue
+                        probe = _replace(te, {e: sentinel}) if e[0] not in ("v", "c") else te
+                        if _refs(probe, d):
+                            need_save = True
+                            break
+                    if need_save:
+                        n = self._new_temp(self.w)
+                        self._rec("assign", n, ("v", d, self.w))
+                        self._out.append(f"{n} = {d};")
+                        for tk in ("cond", "ijmp"):
+                            if state[tk] is not None:
+                                state[tk] = _subst(state[tk], d, ("v", n, self.w))
+                se = self._simplify_expr(e)
+                self._rec("assign", d, se)
+                self._out.append(f"{d} = {self.render(se)};")
                 if e[0] not in ("v", "c"):
                     done[e] = ("v", d, _size(e))
                     pend = {k: _replace(x, {e: done[e]}) for k, x in pend.items()}
+                    if state is not None:
+                        for tk in ("cond", "ijmp"):
+                            if state[tk] is not None:
+                                state[tk] = _replace(state[tk], {e: done[e]})
         return done
 
     def condition(self, b):
@@ -997,7 +1153,19 @@ class IRLifter:
             st = self._bstate[b.addr]
             self._out = saved
         c = st["cond"]
-        return self.render(c) if c is not None else "/* cond */ 1"
+        return self.render(self._simplify_expr(c)) if c is not None else "/* cond */ 1"
+
+    def ret_expr(self, b):
+        """The expression `ret()` returns for block `b` (None for a void function)."""
+        if self._ret_void:
+            return None
+        env = getattr(self, "_env_end", {}) if self._cur == b.addr else {}
+        r = self._canon(self.arch.ret)
+        e = env.get(r)
+        if e is None:
+            n = (self.def_names or {}).get(b.addr, {}).get(r) or (self.entry_names or {}).get(b.addr, {}).get(r, r)
+            e = self._consts.get(n, ("v", n, self.w))
+        return self._simplify_expr(e)
 
     def ret(self, b):
         st = self._bstate.get(b.addr) or {}
@@ -1005,13 +1173,7 @@ class IRLifter:
             return f"return {st['tail']};" if not self._ret_void else f"{st['tail']};\nreturn;"
         if self._ret_void:
             return "return;"
-        env = getattr(self, "_env_end", {}) if self._cur == b.addr else {}
-        r = self._canon(self.arch.ret)
-        e = env.get(r)
-        if e is None:
-            n = (self.def_names or {}).get(b.addr, {}).get(r) or (self.entry_names or {}).get(b.addr, {}).get(r, r)
-            e = self._consts.get(n, ("v", n, self.w))
-        return f"return {self.render(e)};"
+        return f"return {self.render(self.ret_expr(b))};"
 
     def indirect(self, b):
         st = self._bstate.get(b.addr) or {}
@@ -1048,7 +1210,11 @@ class IRLifter:
     def register_decls(self, sig, counts):
         params = set(re.findall(r"\b(\w+)(?=[,)])", sig.split("(", 1)[1]))
         regs = {self._canon(r) for r in self.arch.args} | {self._canon(self.arch.ret)}
-        pat = re.compile(r"([avtsx]\d{1,2}|r\d{1,2}|at|hi|lo|fp|s\d{1,2}|f[sat]?\d{1,2}|[re]?[abcd]x|[re]?[sd]i|r\d+[dwb]?)(_\d+)?")
+        pat = re.compile(
+            r"([avtsxw]\d{1,2}|r\d{1,2}|at|hi|lo|fp|s\d{1,2}|f[sat]?\d{1,2}"
+            r"|[re]?[abcd]x|[re]?[sd]i|[re]?[sb]p|[abcd][lh]|[sd]il|bpl|spl|r\d+[dwb]?"
+            r"|cf|of|sf|zf|pf|af|df|ng|zr|cy|ov|tmpng|tmpzr|tmpcy|tmpov)(_\d+)?"
+        )
         out = []
         for n in sorted(counts):
             if n in params or n in self._temps or n in self._locals or not pat.fullmatch(n):
@@ -1063,12 +1229,15 @@ class IRLifter:
         return out
 
     def preamble(self, counts):
-        """Struct declarations for the recovered types this function's text uses."""
+        """Struct declarations and used bit-helper definitions for this function's emitted C."""
         out, counts = [], dict(counts)
         for st in getattr(self, "_sig_structs", ()):
             counts[st] = counts.get(st, 0) + 1     # used by the signature even if not the body
         for st in self.structs.used(counts):
             out += self.structs.decl(st) + [""]
+        helpers = _helper_decls(counts)
+        if helpers:
+            out += helpers + [""]
         return out
 
     # -- rendering ----------------------------------------------------------
@@ -1120,6 +1289,34 @@ class IRLifter:
         if -0x10000 < s < 0:
             return str(s)
         return str(v) if v < 10 else hex(v)
+
+
+def _helper_decls(counts):
+    """Static inline C definitions for P-code helper intrinsics actually referenced in `counts`."""
+    decls = []
+    for w in (8, 16, 32, 64):
+        ut = f"uint{w}_t"
+        if counts.get(f"__int_carry{w}"):
+            decls.append(f"static inline int __int_carry{w}({ut} a, {ut} b) {{ return ({ut})(a + b) < a; }}")
+        if counts.get(f"__int_scarry{w}"):
+            decls.append(f"static inline int __int_scarry{w}({ut} a, {ut} b) {{ {ut} r = ({ut})(a + b); return (int)((((~(a ^ b)) & (a ^ r)) >> {w - 1}) & 1); }}")
+        if counts.get(f"__int_sborrow{w}"):
+            decls.append(f"static inline int __int_sborrow{w}({ut} a, {ut} b) {{ {ut} r = ({ut})(a - b); return (int)((((a ^ b) & (a ^ r)) >> {w - 1}) & 1); }}")
+        if counts.get(f"__popcount{w}"):
+            decls.append(f"static inline int __popcount{w}({ut} a) {{ return __builtin_popcountll((unsigned long long)a); }}")
+        if counts.get(f"__lzcount{w}"):
+            decls.append(f"static inline int __lzcount{w}({ut} a) {{ return a ? __builtin_clzll((unsigned long long)a) - {64 - w} : {w}; }}")
+    for name, body in (
+        ("__float_nan", "static inline int __float_nan(double a) { return a != a; }"),
+        ("__float_abs", "static inline double __float_abs(double a) { return a < 0.0 ? -a : a; }"),
+        ("__float_sqrt", "static inline double __float_sqrt(double a) { return __builtin_sqrt(a); }"),
+        ("__float_ceil", "static inline double __float_ceil(double a) { return __builtin_ceil(a); }"),
+        ("__float_floor", "static inline double __float_floor(double a) { return __builtin_floor(a); }"),
+        ("__float_round", "static inline double __float_round(double a) { return __builtin_round(a); }"),
+    ):
+        if counts.get(name):
+            decls.append(body)
+    return decls
 
 
 def _unmode(t):
