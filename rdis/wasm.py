@@ -84,6 +84,8 @@ class WasmModule:
         if len(data) < 8:
             raise ValueError("truncated WebAssembly header")
         self.version = struct.unpack_from("<I", data, 4)[0]
+        if self.version != 1:
+            raise ValueError(f"unsupported WebAssembly version {self.version:#x} (only core modules, version 1)")
         self.errors = []
         self._parse_sections()
         self.funcs = self._build_funcs()

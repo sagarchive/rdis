@@ -116,6 +116,8 @@ def disassemble(prog, func):
 def _dot_label(s, limit=90):
     """Escape one line of text for a Graphviz quoted (record) label. Backslash and quote must be
     escaped or the label terminates early and the node box renders with text spilling outside it."""
+    # Control characters are invalid in SVG, and a NUL ends the DOT text early.
+    s = "".join(" " if (c < " " and c not in "\r\n") or c == "\x7f" else c for c in s)
     if len(s) > limit:
         s = s[:limit - 1] + "…"
     return s.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
